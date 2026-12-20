@@ -4,6 +4,8 @@
 
 Raw code leaks secrets, exposes private logic, locks people into your stack, and leaves you with a support queue. Ghostspec turns a working tool into a compact, scrubbed behavioral blueprint and test suite so others can rebuild it with AI and tailor the last 20% to their own setup.
 
+![Ghostspec — Keep the mess, share the idea](https://ghostspec.ai/concept.gif)
+
 > [!IMPORTANT]
 > **Intended use:** Ghostspec is only for sharing tools **you created yourself** (or are authorized to share) that you **want to make accessible to the world**. Do not use it on third-party software, proprietary or client code, or anything you aren't comfortable publishing openly. Always read the generated `.ghostspec.json` before sharing.
 
