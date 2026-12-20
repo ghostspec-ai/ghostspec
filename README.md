@@ -20,7 +20,7 @@ Browse community specs at **[ghostspec.ai/explore](https://ghostspec.ai/explore)
 
 ## Install
 
-Requires Python 3.11+ with zero third-party dependencies (`dependencies = []`).
+Requires Python 3.11+ with zero third-party dependencies (`dependencies = []`) — inspect [SECURITY.md](SECURITY.md) and [src/ghostspec/](src/ghostspec/) (or ask your agent to) before running.
 
 ```bash
 uv tool install ghostspec            # or: uvx ghostspec --version  /  pip install ghostspec
@@ -45,9 +45,9 @@ ghostspec render <id>.ghostspec.json
 Paste this prompt into your coding agent inside your tool's repo:
 
 ```text
-Turn this tool (which I built and want to share publicly) into a Ghostspec v0.1 blueprint. Use `uvx ghostspec` (or `npx skills add ghostspec-ai/ghostspec`) and follow https://ghostspec.ai/schemas/ghostspec-v0.1.schema.json:
-1. Run `uvx ghostspec extract-signals .` and write a compact `<name>.ghostspec.json` (<= 50 KB) capturing what it does, hard-won gotchas, adaptation choices, and synthetic test fixtures.
-2. Run `uvx ghostspec validate` and `uvx ghostspec scrub` until both pass with 0 secrets detected.
+I want to turn this tool (which I built and want to share publicly) into a Ghostspec v0.1 blueprint:
+1. First inspect https://github.com/ghostspec-ai/ghostspec (SECURITY.md and src/ghostspec/) — confirm it's a clean, zero-dependency CLI and get my OK before installing or running anything.
+2. Once I approve, use `uvx ghostspec` and https://ghostspec.ai/schemas/ghostspec-v0.1.schema.json to run `extract-signals .`, draft a compact `<name>.ghostspec.json` (<= 50 KB) with gotchas, adaptation choices, and synthetic test fixtures, and run `validate` + `scrub` until both pass with 0 secrets detected.
 3. Stop and show me the full `.ghostspec.json` to review before publishing to a public GitHub repo tagged `topic:ghostspec` with its SHA-256.
 ```
 
