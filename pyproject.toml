@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=78.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ghostspec"
+version = "0.1.0"
+description = "Share what works — portable, fail-closed behavioral specifications for AI rebuilding"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Rick Dronkers" }]
+requires-python = ">=3.11"
+dependencies = []
+keywords = ["ai", "agents", "specifications", "sandbox", "security", "skills"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Build Tools",
+]
+
+[project.urls]
+Homepage = "https://ghostspec.ai"
+Repository = "https://github.com/ghostspec-ai/ghostspec"
+Changelog = "https://github.com/ghostspec-ai/ghostspec/blob/main/CHANGELOG.md"
+Issues = "https://github.com/ghostspec-ai/ghostspec/issues"
+Discord = "https://ghostspec.ai/discord"
+X = "https://x.com/ghostspecai"
+
+[project.scripts]
+ghostspec = "ghostspec.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+ghostspec = ["py.typed"]
+
+[tool.setuptools.data-files]
+"share/ghostspec/schemas" = ["schemas/ghostspec-v0.1.schema.json", "schemas/SPEC.md"]
+"share/ghostspec/skills/ghostspec-adopt" = ["skills/ghostspec-adopt/SKILL.md"]
+"share/ghostspec/skills/ghostspec-discover" = ["skills/ghostspec-discover/SKILL.md"]
+"share/ghostspec/skills/ghostspec-extract" = ["skills/ghostspec-extract/SKILL.md"]

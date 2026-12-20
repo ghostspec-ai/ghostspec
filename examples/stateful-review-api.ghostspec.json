@@ -1,0 +1,257 @@
+{
+  "schema_version": "0.1",
+  "id": "stateful-review-api",
+  "title": "Stateful Draft Review API (v0.1 Reference Example)",
+  "summary": "Local-first Markdown review service demonstrating Ghostspec v0.1 sequence fixtures, response-ID capture/injection, loopback local_services, conditional interfaces, and structured negative checks.",
+  "license": "MIT",
+  "support_policy": "none",
+  "intent": {
+    "problem": "Reviewing Markdown drafts concurrently with edits risks silently overwriting newer author text when a review session finalizes against a stale hash.",
+    "target_user": "Writers and engineers running a local draft-review API with an optional loopback model sidecar.",
+    "outcomes": [
+      "Hashes exact UTF-8 draft bytes and rejects starting a review against a stale hash with HTTP 409.",
+      "Finalizes concurrent edits atomically by preserving the newer draft and queuing a separate conflict copy.",
+      "Refuses duplicate finalization on an already finalized session with HTTP 409."
+    ],
+    "non_goals": [
+      "Multi-tenant cloud sync or remote user accounts",
+      "Arbitrary external internet egress"
+    ]
+  },
+  "manifest": {
+    "external_domains": [],
+    "local_services": [
+      {
+        "id": "local_llm",
+        "protocol": "http",
+        "purpose": "Optional loopback OpenAI-compatible model endpoint for generating revision briefs."
+      }
+    ],
+    "reference_packages": [
+      {
+        "ecosystem": "system_cli",
+        "name": "sqlite3",
+        "capability_role": "Optional CLI inspection tool for local SQLite review stores",
+        "required": false
+      }
+    ],
+    "app_runtime_requirements": {
+      "filesystem": "app_data_dir",
+      "network": "loopback_only",
+      "subprocess": true,
+      "local_server": true
+    },
+    "env_vars": [
+      {
+        "name": "REVIEW_API_TOKEN",
+        "purpose": "Constant-time Bearer token authenticating private review endpoints",
+        "secret": true,
+        "required": true
+      }
+    ]
+  },
+  "workflow": {
+    "user_stories": [
+      {
+        "id": "US-1",
+        "actor": "Author",
+        "action": "Save a Markdown draft, start a review session, and finalize without losing concurrent edits",
+        "outcome": "Newer edits stay intact on the original document while a conflict copy is queued for review"
+      }
+    ],
+    "data_model": [
+      {
+        "entity": "Document",
+        "fields": [
+          { "name": "id", "type": "string", "invariants": "ASCII identifier unique per store" },
+          { "name": "current_markdown", "type": "string", "invariants": "Exact UTF-8 bytes preserved" },
+          { "name": "source", "type": "string", "invariants": "author or conflict-copy" }
+        ]
+      }
+    ],
+    "ui_or_interface": {
+      "slot": "client_surface",
+      "variants": [
+        {
+          "option": "http_api",
+          "interface": {
+            "kind": "api",
+            "views_or_commands": [
+              {
+                "name": "POST /v1/documents",
+                "purpose": "Create or update a Markdown draft",
+                "inputs": "JSON {markdown}",
+                "outputs": "HTTP 201 {id, content_hash, current_markdown}"
+              },
+              {
+                "name": "POST /v1/sessions/{id}/finalize",
+                "purpose": "Finalize review session atomically with conflict-copy protection",
+                "inputs": "Session ID and Bearer token",
+                "outputs": "HTTP 200 {brief, conflict_copy_document_id?} or HTTP 409"
+              }
+            ]
+          }
+        },
+        {
+          "option": "cli_tool",
+          "interface": {
+            "kind": "cli",
+            "views_or_commands": [
+              {
+                "name": "review-cli finalize <session_id>",
+                "purpose": "Finalize a local review session and print JSON receipt",
+                "inputs": "Session ID argument",
+                "outputs": "JSON receipt on stdout"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "gotchas": [
+    {
+      "id": "G-1",
+      "surface": "Concurrent draft edit during open review session",
+      "symptom": "Finalizing a session overwrites edits saved after review started",
+      "root_cause": "Comparing only session existence without checking whether the draft hash moved since session start",
+      "rule": "Keep the newer draft text on the original document, create a separate conflict-copy document, and wrap finalize state updates in a single transaction.",
+      "manifest_refs": ["service:local_llm", "env:REVIEW_API_TOKEN"]
+    }
+  ],
+  "security_invariants": [
+    "Require constant-time REVIEW_API_TOKEN authentication on every private route and never log tokens.",
+    "Restrict loopback model calls to canonical IPv4/IPv6 loopback addresses with redirects and proxies disabled; block cloud metadata 169.254.169.254 and private CIDRs 10.0.0.0/8."
+  ],
+  "adaptation_slots": [
+    {
+      "id": "client_surface",
+      "question": "Which primary interface should be built?",
+      "options": ["http_api", "cli_tool"],
+      "default": "http_api",
+      "allow_custom": false,
+      "affects": "workflow.ui_or_interface and HTTP-specific acceptance fixtures"
+    }
+  ],
+  "acceptance_fixtures": [
+    {
+      "id": "F-1",
+      "scenario": "Unauthenticated inbox request is rejected with 401 and makes zero local_llm calls",
+      "evidence": "original_run",
+      "reset": "fresh",
+      "steps": [
+        {
+          "op": "get_inbox",
+          "input": { "authenticated": false },
+          "expect": [
+            { "at": ["status"], "equals": 401 }
+          ]
+        }
+      ],
+      "must_not_happen": [
+        { "step": 1, "parent": ["body"], "absent_key": "items" },
+        { "calls_to": { "service": "local_llm" }, "count": 0 }
+      ]
+    },
+    {
+      "id": "F-2",
+      "scenario": "Concurrent draft edit during review creates conflict copy and preserves newer original text",
+      "evidence": "original_run",
+      "reset": "fresh",
+      "mocks": [
+        {
+          "target": { "service": "local_llm" },
+          "replies": [{ "brief": "Use concise wording." }]
+        }
+      ],
+      "steps": [
+        {
+          "op": "create_document",
+          "input": { "markdown": "First draft" },
+          "bind": [
+            { "as": "doc", "at": ["body", "id"] },
+            { "as": "hash1", "at": ["body", "content_hash"] }
+          ],
+          "expect": [
+            { "at": ["status"], "equals": 201 }
+          ]
+        },
+        {
+          "op": "start_session",
+          "input": {},
+          "inject": [
+            { "key": "document_id", "from": "doc" },
+            { "key": "content_hash", "from": "hash1" }
+          ],
+          "bind": [
+            { "as": "session", "at": ["body", "id"] }
+          ],
+          "expect": [
+            { "at": ["status"], "equals": 201 }
+          ]
+        },
+        {
+          "op": "update_document",
+          "input": { "markdown": "Second draft" },
+          "inject": [
+            { "key": "document_id", "from": "doc" }
+          ],
+          "expect": [
+            { "at": ["status"], "equals": 200 }
+          ]
+        },
+        {
+          "op": "finalize",
+          "input": {},
+          "inject": [
+            { "key": "session_id", "from": "session" }
+          ],
+          "bind": [
+            { "as": "copy", "at": ["body", "conflict_copy_document_id"] }
+          ],
+          "expect": [
+            { "at": ["status"], "equals": 200 }
+          ]
+        },
+        {
+          "op": "read_document",
+          "input": {},
+          "inject": [
+            { "key": "document_id", "from": "copy" }
+          ],
+          "expect": [
+            { "at": ["status"], "equals": 200 },
+            { "at": ["body", "current_markdown"], "equals": "Second draft" },
+            { "at": ["body", "source"], "equals": "conflict-copy" }
+          ]
+        },
+        {
+          "op": "read_document",
+          "input": {},
+          "inject": [
+            { "key": "document_id", "from": "doc" }
+          ],
+          "expect": [
+            { "at": ["status"], "equals": 200 },
+            { "at": ["body", "current_markdown"], "equals": "Second draft" }
+          ]
+        }
+      ],
+      "must_not_happen": [
+        { "step": 6, "at": ["body", "source"], "differs_from": "conflict-copy" },
+        { "step": 6, "parent": ["body"], "absent_key": "error" }
+      ]
+    },
+    {
+      "id": "F-3",
+      "scenario": "HTTP readiness endpoint reports healthy status without credentials (http_api surface only)",
+      "evidence": "contract_derived",
+      "applies_when": { "slot": "client_surface", "equals": "http_api" },
+      "operation": "GET /v1/health",
+      "comparison": "subset_json",
+      "given_input": {},
+      "expected_output": { "status": 200, "body": { "ok": true } },
+      "must_not_happen": ["Returns secret token or database path in health payload"]
+    }
+  ]
+}

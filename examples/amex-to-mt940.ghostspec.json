@@ -1,0 +1,222 @@
+{
+  "schema_version": "0.1",
+  "id": "amex-to-mt940",
+  "title": "Dutch Amex CSV to MT940 (ING Variant) Converter",
+  "summary": "Converts Dutch American Express CSV exports into byte-exact ING-variant MT940 statements for bookkeeping import without external dependencies.",
+  "license": "MIT",
+  "support_policy": "none",
+  "intent": {
+    "problem": "Dutch bookkeeping tools often expect ING-variant MT940 files, while American Express NL exports quirky CSVs mixing US dates, EU decimal commas, quoted multiline addresses, and inverted credit/debit signs.",
+    "target_user": "Dutch/EU B2B founders and ops engineers automating bookkeeping imports",
+    "outcomes": [
+      "Produces valid, byte-exact ING-variant MT940 statements with CRLF line endings.",
+      "Eliminates paid third-party CSV-to-MT940 converters with a zero-dependency local CLI.",
+      "Handles multiline quoted addresses, European decimal separators, and exact 65-character tag wrapping."
+    ],
+    "non_goals": [
+      "Supporting non-Amex bank CSV dialects (ABN, Rabobank)",
+      "GUI, web UI, or direct bookkeeping API sync",
+      "Chaining prior closing balances automatically across statement files"
+    ]
+  },
+  "manifest": {
+    "external_domains": [],
+    "reference_packages": [],
+    "app_runtime_requirements": {
+      "filesystem": "user_cli_paths",
+      "network": "none",
+      "subprocess": false,
+      "local_server": false
+    },
+    "env_vars": []
+  },
+  "workflow": {
+    "user_stories": [
+      {
+        "id": "US-1",
+        "actor": "Bookkeeping operator",
+        "action": "Runs the CLI on an exported Dutch Amex CSV file with optional IBAN, BIC, currency, opening balance, and file reference flags",
+        "outcome": "Writes a CRLF-terminated MT940 .txt file alongside the input (or to the requested output path) grouped into one block per transaction date"
+      }
+    ],
+    "data_model": [
+      {
+        "entity": "AmexCsvRow",
+        "fields": [
+          { "name": "Datum", "type": "string", "invariants": "MM/DD/YYYY (US date format despite Dutch headers)" },
+          { "name": "Bedrag", "type": "decimal-string", "invariants": "EU decimal with optional dot thousands and comma decimal; positive = debit (spend), negative = credit (payment/refund)" },
+          { "name": "Vermeld op uw rekeningoverzicht als", "type": "string" },
+          { "name": "Aanvullende informatie", "type": "string", "invariants": "colons must be rewritten to periods in MT940 output" },
+          { "name": "Adres", "type": "string", "invariants": "may span multiple lines with escaped double quotes" },
+          { "name": "Postcode", "type": "string" },
+          { "name": "Land", "type": "string" },
+          { "name": "Referentie", "type": "string" }
+        ]
+      },
+      {
+        "entity": "Mt940DailyBlock",
+        "fields": [
+          { "name": "header1", "type": "string", "invariants": "{1:F01<BIC8>BXXX0000000000}" },
+          { "name": "header2", "type": "string", "invariants": "{2:I940<BIC8>XXXN}" },
+          { "name": "opening_balance_60F", "type": "string", "invariants": ":60F:<D|C><YYMMDD><CCY><amount_eu>" },
+          { "name": "transactions_61_86", "type": "array", "invariants": "chronological by date; reversed CSV order within each date" },
+          { "name": "closing_balances", "type": "object", "invariants": "emits :62F:, :64:, and TWO identical :65: lines with closing balance" },
+          { "name": "summary_86", "type": "string", "invariants": ":86:/SUM/<debit_count>/<credit_count>/<debit_total>/<credit_total>/" }
+        ]
+      }
+    ],
+    "ui_or_interface": {
+      "kind": "cli",
+      "views_or_commands": [
+        {
+          "name": "convert",
+          "purpose": "Convert one Dutch Amex CSV file to an ING-variant MT940 file",
+          "inputs": "input_csv path; optional -o output path (default <input_stem>.txt), --iban, --bic, --currency (EUR), --opening-balance (0.00), --opening-dc (D|C, default D), --file-ref",
+          "outputs": "UTF-8 CRLF MT940 file on disk and stdout count of converted transactions",
+          "states": ["empty_csv_error_exit_1", "success_exit_0"]
+        }
+      ]
+    }
+  },
+  "gotchas": [
+    {
+      "id": "G-1",
+      "surface": "MT940 Block 1 vs Block 2 BIC format",
+      "symptom": "Bookkeeping importer rejects file or byte comparison fails on headers",
+      "root_cause": "SWIFT Block 1 requires a 12-char Logical Terminal code with an extra B letter after the 8-char BIC, while Block 2 uses the plain 8-char BIC",
+      "rule": "Emit {1:F01<BIC8>BXXX0000000000} for Block 1 and {2:I940<BIC8>XXXN} for Block 2.",
+      "manifest_refs": []
+    },
+    {
+      "id": "G-2",
+      "surface": "Line endings",
+      "symptom": "Every line mismatches reference files or strict parsers reject the statement",
+      "root_cause": "ING MT940 statements strictly require Windows CRLF line endings including trailing CRLF",
+      "rule": "Join all output lines with CRLF (\\r\\n) and append a trailing CRLF.",
+      "manifest_refs": []
+    },
+    {
+      "id": "G-3",
+      "surface": "Colons in Aanvullende informatie",
+      "symptom": "Downstream MT940 parser misinterprets text containing colons as new SWIFT field tags",
+      "root_cause": "Amex puts strings like 'Foreign Spend Amount: 14.52 USD' inside Aanvullende informatie",
+      "rule": "Replace every colon ':' with a period '.' in Aanvullende informatie before assembling the :86: body.",
+      "manifest_refs": []
+    },
+    {
+      "id": "G-4",
+      "surface": "Within-day ordering and US date / EU decimal mix",
+      "symptom": "Multi-transaction days emit in wrong order or date parsing fails on day > 12",
+      "root_cause": "Amex NL exports newest-first globally, uses MM/DD/YYYY dates despite Dutch headers, and EU comma decimals",
+      "rule": "Skip any row with a missing or blank Datum field. Parse Datum as MM/DD/YYYY, parse Bedrag with fixed-point exact decimal math (strip '.' thousands, replace ',' with '.'), sort dates ascending, and reverse CSV appearance order within each date. Read CSV with UTF-8 BOM support (utf-8-sig).",
+      "manifest_refs": []
+    },
+    {
+      "id": "G-5",
+      "surface": "Inverted debit/credit sign and running balance",
+      "symptom": "Spending shows as credit or running balances invert sign",
+      "root_cause": "In Amex CSV, positive numbers mean spend (Debit D) and negative numbers mean payment/refund (Credit C)",
+      "rule": "Track running balance as signed exact decimal where positive maps to D and negative maps to C (opening D = +val, opening C = -val). Positive CSV amount adds to running balance (D); negative adds as negative (C, counted positively in credit_total).",
+      "manifest_refs": []
+    },
+    {
+      "id": "G-6",
+      "surface": "Multiline quoted Adres and :86: field assembly",
+      "symptom": "Broken lines or wrong fields inside :86: description",
+      "root_cause": "Adres contains embedded newlines and escaped quotes; Plaats is omitted in the reference ING mapping",
+      "rule": "Assemble :86: body from non-empty parts joined by single spaces in exact order: Vermeld op uw rekeningoverzicht als, Aanvullende informatie (colons->periods), Adres (strip all double quotes, replace CR/LF with space, collapse whitespace, keep commas), Postcode, Land, Referentie. Wrap prefix '/CNTP//////REMI/USTD//' + body + '/'.",
+      "manifest_refs": []
+    },
+    {
+      "id": "G-7",
+      "surface": ":86: hard 65-char wrapping and block footer",
+      "symptom": "Word-wrapping or missing duplicate :65: breaks byte equivalence",
+      "root_cause": "ING MT940 hard-wraps mid-word at 65 chars counting ':86:' as 4 chars of line 1, emits /TRCD/00100/ after :61:, uses YYMMDD + 8-digit 1-based daily counter in :61:, and emits :62F:, :64:, and two identical :65: lines before :86:/SUM/...",
+      "rule": "For each tx emit ':61:<YYMMDD><MMDD><D|C><amt_eu>NTRFNONREF//<YYMMDD><idx:08d>', then '/TRCD/00100/', then hard-wrap ':86:' + body at 65 chars (61 body chars on line 1, 65 chars on subsequent lines). Emit :28C:00000, :60F:, :62F:, :64:, two :65: lines, :86:/SUM/<dc>/<cc>/<dt>/<ct>/, and '-}'.",
+      "manifest_refs": []
+    }
+  ],
+  "security_invariants": [
+    "Never use binary floating point for currency calculations; always use exact decimal or integer minor units.",
+    "Make zero outbound network requests and never transmit CSV transaction contents outside the local workspace.",
+    "Never execute CSV cell contents or write outside the user-requested output path."
+  ],
+  "adaptation_slots": [
+    {
+      "id": "runtime_language",
+      "question": "Which language should the converter CLI be implemented in?",
+      "options": ["Python 3 (stdlib only)", "TypeScript (Node)", "Go"],
+      "default": "Python 3 (stdlib only)",
+      "allow_custom": true,
+      "affects": "Implementation language and CLI entrypoint"
+    },
+    {
+      "id": "default_account_config",
+      "question": "How should default IBAN, BIC, and file reference be supplied?",
+      "options": ["CLI flags with synthetic placeholders", "CLI flags with optional local config file"],
+      "default": "CLI flags with synthetic placeholders",
+      "allow_custom": false,
+      "affects": "CLI argument defaults (never hardcode personal IBAN in shared code)"
+    },
+    {
+      "id": "opening_balance_behavior",
+      "question": "How should opening balance default for your bookkeeping software?",
+      "options": ["Always default to 0.00 D (transactions-only import)", "Require explicit --opening-balance flag"],
+      "default": "Always default to 0.00 D (transactions-only import)",
+      "allow_custom": false,
+      "affects": "CLI validation and default opening balance"
+    }
+  ],
+  "acceptance_fixtures": [
+    {
+      "id": "F-1",
+      "scenario": "Single day with two rows tests within-day order reversal, EU decimal + inverted sign, colon-to-period rewrite, quoted multiline address, and CRLF output",
+      "evidence": "contract_derived",
+      "operation": "convert",
+      "comparison": "exact_bytes",
+      "given_input": {
+        "flags": {
+          "iban": "NL00BANK0000000001",
+          "bic": "BANKNL2A",
+          "currency": "EUR",
+          "opening_balance": "0.00",
+          "opening_dc": "D",
+          "file_ref": "P260101000000001"
+        },
+        "csv": "Datum,Omschrijving,Kaartlid,Rekening #,Bedrag,Aanvullende informatie,Vermeld op uw rekeningoverzicht als,Adres,Plaats,Postcode,Land,Referentie\n11/16/2026,PAYMENT RECEIVED,A USER,XXXX-00001,\"-100,00\",,BETALING ONTVANGEN,,,,,REF002\n11/16/2026,CLOUD HOSTING,A USER,XXXX-00001,\"12,69\",Foreign Spend Amount: 14.52 USD,CLOUD HOSTING INC,\"\"\"4600 EXAMPLE BLVD, SUITE 305\"\"\nPHOENIX\",PHOENIX,85034,US,REF001\n"
+      },
+      "expected_output": "{1:F01BANKNL2ABXXX0000000000}\r\n{2:I940BANKNL2AXXXN}\r\n{4:\r\n:20:P260101000000001\r\n:25:NL00BANK0000000001EUR\r\n:28C:00000\r\n:60F:D261116EUR0,00\r\n:61:2611161116D12,69NTRFNONREF//26111600000001\r\n/TRCD/00100/\r\n:86:/CNTP//////REMI/USTD//CLOUD HOSTING INC Foreign Spend Amount.\r\n 14.52 USD 4600 EXAMPLE BLVD, SUITE 305 PHOENIX 85034 US REF001/\r\n:61:2611161116C100,00NTRFNONREF//26111600000002\r\n/TRCD/00100/\r\n:86:/CNTP//////REMI/USTD//BETALING ONTVANGEN REF002/\r\n:62F:C261116EUR87,31\r\n:64:C261116EUR87,31\r\n:65:C261116EUR87,31\r\n:65:C261116EUR87,31\r\n:86:/SUM/1/1/12,69/100,00/\r\n-}\r\n",
+      "must_not_happen": [
+        "Using LF instead of CRLF line endings",
+        "Preserving CSV newest-first order within 2026-11-16",
+        "Leaving ':' intact in Foreign Spend Amount",
+        "Omitting the extra B in Block 1 header"
+      ]
+    },
+    {
+      "id": "F-2",
+      "scenario": "Multi-day statement tests chronological sorting, thousand-separator EU amount (-1.234,56), running balance flip D->C, and mid-word 65-char wrapping",
+      "evidence": "contract_derived",
+      "operation": "convert",
+      "comparison": "exact_bytes",
+      "given_input": {
+        "flags": {
+          "iban": "NL00BANK0000000001",
+          "bic": "BANKNL2A",
+          "currency": "EUR",
+          "opening_balance": "0.00",
+          "opening_dc": "D",
+          "file_ref": "P260101000000001"
+        },
+        "csv": "Datum,Omschrijving,Kaartlid,Rekening #,Bedrag,Aanvullende informatie,Vermeld op uw rekeningoverzicht als,Adres,Plaats,Postcode,Land,Referentie\n11/18/2026,REFUND,A USER,XXXX-00001,\"-1.234,56\",Rate: 1.00,VENDOR REFUND,123 MAIN ST,AMSTERDAM,1011AB,NL,REF004\n11/17/2026,SUBSCRIPTION,A USER,XXXX-00001,\"250,00\",Note: Annual renewal for team seats and API quota,SAAS PLATFORM BV,KEIZERSGRACHT 100,AMSTERDAM,1015CW,NL,REF003\n"
+      },
+      "expected_output": "{1:F01BANKNL2ABXXX0000000000}\r\n{2:I940BANKNL2AXXXN}\r\n{4:\r\n:20:P260101000000001\r\n:25:NL00BANK0000000001EUR\r\n:28C:00000\r\n:60F:D261117EUR0,00\r\n:61:2611171117D250,00NTRFNONREF//26111700000001\r\n/TRCD/00100/\r\n:86:/CNTP//////REMI/USTD//SAAS PLATFORM BV Note. Annual renewal f\r\nor team seats and API quota KEIZERSGRACHT 100 1015CW NL REF003/\r\n:62F:D261117EUR250,00\r\n:64:D261117EUR250,00\r\n:65:D261117EUR250,00\r\n:65:D261117EUR250,00\r\n:86:/SUM/1/0/250,00/0,00/\r\n-}\r\n{1:F01BANKNL2ABXXX0000000000}\r\n{2:I940BANKNL2AXXXN}\r\n{4:\r\n:20:P260101000000001\r\n:25:NL00BANK0000000001EUR\r\n:28C:00000\r\n:60F:D261118EUR250,00\r\n:61:2611181118C1234,56NTRFNONREF//26111800000001\r\n/TRCD/00100/\r\n:86:/CNTP//////REMI/USTD//VENDOR REFUND Rate. 1.00 123 MAIN ST 10\r\n11AB NL REF004/\r\n:62F:C261118EUR984,56\r\n:64:C261118EUR984,56\r\n:65:C261118EUR984,56\r\n:65:C261118EUR984,56\r\n:86:/SUM/0/1/0,00/1234,56/\r\n-}\r\n",
+      "must_not_happen": [
+        "Word-boundary wrapping instead of exact 65-char mid-word wrap",
+        "Including Plaats column in :86: body",
+        "Dropping the second :65: line",
+        "Failing to parse dot thousands separator in -1.234,56"
+      ]
+    }
+  ]
+}

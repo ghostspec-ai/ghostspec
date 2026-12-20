@@ -1,0 +1,159 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-packaging-and-schema:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Type-check and lint (mypy + ruff)
+        run: |
+          uvx mypy --ignore-missing-imports src/ghostspec
+          uvx ruff check --select F src/ghostspec tests
+      - name: Verify Draft 2020-12 schema parity (valid + invalid cases)
+        run: |
+          uvx --with jsonschema python3 - <<'PY'
+          import copy, json, pathlib, jsonschema
+
+          s01 = json.loads(pathlib.Path("schemas/ghostspec-v0.1.schema.json").read_text())
+          v01 = jsonschema.Draft202012Validator(s01)
+          jsonschema.Draft202012Validator.check_schema(s01)
+          ex_mt = json.loads(pathlib.Path("examples/amex-to-mt940.ghostspec.json").read_text())
+          ex_auth = json.loads(pathlib.Path("examples/browser-auth-token-service.ghostspec.json").read_text())
+          ex_api = json.loads(pathlib.Path("examples/stateful-review-api.ghostspec.json").read_text())
+          v01.validate(ex_mt)
+          v01.validate(ex_auth)
+          v01.validate(ex_api)
+
+          bad_bytes = copy.deepcopy(ex_mt)
+          bad_bytes["acceptance_fixtures"][0]["comparison"] = "exact_bytes"
+          bad_bytes["acceptance_fixtures"][0]["expected_output"] = {"not": "string"}
+          assert list(v01.iter_errors(bad_bytes)), "schema must reject non-string exact_bytes expected_output"
+
+          bad_ver = copy.deepcopy(ex_mt)
+          bad_ver["schema_version"] = "0.2"
+          assert list(v01.iter_errors(bad_ver)), "schema must reject unsupported schema_version"
+
+          bad_mock_ext = copy.deepcopy(ex_mt)
+          bad_mock_ext["acceptance_fixtures"][0]["mock_external"] = {}
+          assert list(v01.iter_errors(bad_mock_ext)), "schema must reject unsupported mock_external"
+
+          short_ok = copy.deepcopy(ex_mt)
+          short_ok["id"] = "hl"
+          v01.validate(short_ok)
+          for bad_id in ("a", "-a", "a-"):
+              bad_short = copy.deepcopy(ex_mt)
+              bad_short["id"] = bad_id
+              assert list(v01.iter_errors(bad_short)), f"schema must reject invalid id {bad_id!r}"
+
+          camel = copy.deepcopy(ex_api)
+          camel["acceptance_fixtures"][0]["steps"][0]["input"] = {"reviewId": "r-1", "pullRequest": {"baseRef": "main"}}
+          camel["acceptance_fixtures"][0]["steps"][0]["expect"] = [{"at": ["body", "reviewId"], "equals": "r-1"}]
+          camel["acceptance_fixtures"][0]["must_not_happen"][0]["absent_key"] = "secretItems"
+          v01.validate(camel)
+          bad_op = copy.deepcopy(ex_api)
+          bad_op["acceptance_fixtures"][0]["steps"][0]["op"] = "createReview"
+          assert list(v01.iter_errors(bad_op)), "schema must reject camelCase op"
+          print("Schema parity OK (valid + invalid cases)")
+          PY
+      - name: Build wheel & sdist, run twine check, and smoke-test clean venv install
+        run: |
+          uv build
+          uvx twine check --strict dist/*
+          python3 - <<'PY'
+          import pathlib, subprocess, tempfile, zipfile
+
+          wheels = sorted(pathlib.Path("dist").glob("ghostspec-*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          whl = wheels[0]
+          with zipfile.ZipFile(whl) as zf:
+              names = set(zf.namelist())
+              meta_name = next(n for n in names if n.endswith(".dist-info/METADATA"))
+              meta = zf.read(meta_name).decode("utf-8")
+              assert "Requires-Dist:" not in meta, f"Unexpected runtime dependency in METADATA:\n{meta}"
+              assert "License-Expression: MIT" in meta, f"Missing MIT License-Expression:\n{meta}"
+              for req_suffix in (
+                  "licenses/LICENSE",
+                  "ghostspec/py.typed",
+                  "share/ghostspec/schemas/ghostspec-v0.1.schema.json",
+                  "share/ghostspec/schemas/SPEC.md",
+                  "share/ghostspec/skills/ghostspec-adopt/SKILL.md",
+                  "share/ghostspec/skills/ghostspec-discover/SKILL.md",
+                  "share/ghostspec/skills/ghostspec-extract/SKILL.md",
+              ):
+                  assert any(n.endswith(req_suffix) for n in names), f"Missing {req_suffix} in {whl.name}"
+
+          with tempfile.TemporaryDirectory() as td:
+              venv = pathlib.Path(td) / "venv"
+              subprocess.run(["python3", "-m", "venv", str(venv)], check=True)
+              subprocess.run([str(venv / "bin" / "pip"), "install", "--quiet", "--no-deps", str(whl)], check=True)
+              gs = str(venv / "bin" / "ghostspec")
+              subprocess.run([gs, "--version"], check=True)
+              for f in sorted(pathlib.Path("examples").glob("*.ghostspec.json")):
+                  subprocess.run([gs, "validate", str(f)], check=True)
+                  subprocess.run([gs, "scrub", str(f)], check=True)
+          print("Wheel contents + clean venv smoke test OK")
+          PY
+
+  test-macos:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Run unit, conformance, and live Seatbelt test suite
+        run: PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+  test-linux-sandbox:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      PYTHONPATH: src
+      GHOSTSPEC_REQUIRE_BWRAP: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - name: Enable AppArmor bwrap userns profile on Ubuntu 24.04
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          if [ ! -f /etc/apparmor.d/bwrap ]; then
+            sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+
+            include if exists <local/bwrap>
+          }
+          EOF
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          fi
+      - name: Require live Linux bubblewrap + seccomp enforcement
+        run: /usr/bin/python3 -m unittest discover -s tests -p test_linux_bwrap_live.py -v
+      - name: Run full test suite on Linux
+        run: /usr/bin/python3 -m unittest discover -s tests -v

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "ghostspec",
+  "displayName": "Ghostspec",
+  "version": "0.1.0",
+  "description": "Discover, extract, validate, rebuild, and offline-verify portable Ghostspec v0.1 behavioral specifications without sharing private source code or secrets.",
+  "author": {
+    "name": "Ghostspec contributors"
+  },
+  "homepage": "https://ghostspec.ai",
+  "repository": "https://github.com/ghostspec-ai/ghostspec",
+  "license": "MIT",
+  "keywords": [
+    "ghostspec",
+    "behavioral-specs",
+    "sandbox",
+    "verification",
+    "skills",
+    "mcp"
+  ],
+  "suggestedPrompts": [
+    "Use /ghostspec-discover to check if a Ghostspec already exists before building this utility.",
+    "Use /ghostspec-extract to extract a scrubbed v0.1 Ghostspec from this local repository.",
+    "Use /ghostspec-adopt to safely validate, rebuild, and offline-verify this .ghostspec.json file."
+  ]
+}

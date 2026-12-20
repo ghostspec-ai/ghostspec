@@ -1,0 +1,5 @@
+include LICENSE TRADEMARKS.md SECURITY.md CODE_OF_CONDUCT.md CONTRIBUTING.md CHANGELOG.md README.md
+include src/ghostspec/py.typed
+include schemas/SPEC.md schemas/ghostspec-v0.1.schema.json
+include skills/ghostspec-adopt/SKILL.md skills/ghostspec-discover/SKILL.md skills/ghostspec-extract/SKILL.md
+include examples/amex-to-mt940.ghostspec.json examples/browser-auth-token-service.ghostspec.json examples/stateful-review-api.ghostspec.json
