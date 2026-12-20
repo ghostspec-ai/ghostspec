@@ -42,10 +42,13 @@ ghostspec render <id>.ghostspec.json
 
 **Share your own tool:**
 
-```bash
-ghostspec extract-signals /path/to/your-repo   # start a scrubbed <slug>.ghostspec.json
-ghostspec validate <slug>.ghostspec.json && ghostspec scrub <slug>.ghostspec.json
-# Review the JSON, commit to GitHub with topic `ghostspec`, and share its commit-pinned URL + SHA-256
+Paste this prompt into your coding agent inside your tool's repo:
+
+```text
+Turn this tool (which I built and want to share publicly) into a Ghostspec v0.1 blueprint. Use `uvx ghostspec` (or `npx skills add ghostspec-ai/ghostspec`) and follow https://ghostspec.ai/schemas/ghostspec-v0.1.schema.json:
+1. Run `uvx ghostspec extract-signals .` and write a compact `<name>.ghostspec.json` (<= 50 KB) capturing what it does, hard-won gotchas, adaptation choices, and synthetic test fixtures.
+2. Run `uvx ghostspec validate` and `uvx ghostspec scrub` until both pass with 0 secrets detected.
+3. Stop and show me the full `.ghostspec.json` to review before publishing to a public GitHub repo tagged `topic:ghostspec` with its SHA-256.
 ```
 
 See [docs/how-it-works.md](docs/how-it-works.md) for all 9 CLI commands and `topic:ghostspec` publishing, [schemas/SPEC.md](schemas/SPEC.md) for the format contract, and [examples/](examples/) for three ready-to-run specs.
