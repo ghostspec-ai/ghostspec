@@ -20,6 +20,6 @@ def summarize(amounts: list[int | float | Decimal], *, rounding_mode: str = "hal
     return {
         "status": "ok",
         "count": len(dec_vals),
-        "total": total.normalize(),
-        "average": avg.normalize(),
+        "total": total,
+        "average": avg,
     }

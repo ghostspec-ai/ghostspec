@@ -157,22 +157,40 @@ def _validate_observed_calls(obs_calls: Any, errors: list[str]) -> dict[str, int
     return clean
 
 
-def _normalize_decimal(val: int | float | Decimal) -> Decimal | None:
+def _to_exact_decimal(val: int | float | Decimal) -> Decimal | None:
     if is_strict_bool(val):
         return None
     if isinstance(val, Decimal):
-        if not val.is_finite():
+        return val if val.is_finite() else None
+    if isinstance(val, int):
+        return Decimal(val)
+    if isinstance(val, float):
+        if not math.isfinite(val):
             return None
-        return Decimal(0) if val == 0 else val.normalize()
-    if isinstance(val, float) and not math.isfinite(val):
-        return None
-    try:
-        d = Decimal(str(val))
-    except (InvalidOperation, ValueError):
-        return None
-    if not d.is_finite():
-        return None
-    return Decimal(0) if d == 0 else d.normalize()
+        try:
+            d = Decimal(str(val))
+        except (InvalidOperation, ValueError):
+            return None
+        return d if d.is_finite() else None
+    return None
+
+
+def _canonical_decimal_key(d: Decimal) -> tuple[int, tuple[int, ...], int]:
+    """Context-free canonical key for exact Decimal multiset comparison (never rounds to 28 digits)."""
+    sign, digits, exp = d.as_tuple()
+    if not isinstance(exp, int):
+        raise ValueError("Unsupported non-finite numeric value in unordered comparison.")
+    i = 0
+    n = len(digits)
+    while i < n and digits[i] == 0:
+        i += 1
+    if i == n:
+        return (0, (), 0)
+    j = n
+    while j > i and digits[j - 1] == 0:
+        j -= 1
+        exp += 1
+    return (sign, digits[i:j], exp)
 
 
 def _strict_equal(a: Any, b: Any, *, numeric_equiv: bool = False) -> bool:
@@ -182,12 +200,12 @@ def _strict_equal(a: Any, b: Any, *, numeric_equiv: bool = False) -> bool:
     if a is None or b is None:
         return a is None and b is None
     if numeric_equiv and isinstance(a, (int, float, Decimal)) and isinstance(b, (int, float, Decimal)):
-        da = _normalize_decimal(a)
-        db = _normalize_decimal(b)
+        da = _to_exact_decimal(a)
+        db = _to_exact_decimal(b)
         return da is not None and db is not None and da == db
     if isinstance(a, (float, Decimal)) and isinstance(b, (float, Decimal)):
-        da = _normalize_decimal(a)
-        db = _normalize_decimal(b)
+        da = _to_exact_decimal(a)
+        db = _to_exact_decimal(b)
         return da is not None and db is not None and da == db
     if type(a) is not type(b):
         return False
@@ -222,17 +240,17 @@ def _canonical_unordered_key(val: Any, *, numeric_equiv: bool = False) -> Any:
     if val is None:
         return ("N", None)
     if numeric_equiv and isinstance(val, (int, float, Decimal)):
-        dn = _normalize_decimal(val)
+        dn = _to_exact_decimal(val)
         if dn is None:
             raise ValueError("Unsupported non-finite numeric value in unordered comparison.")
-        return ("NUM", dn)
+        return ("NUM", _canonical_decimal_key(dn))
     if is_strict_int(val):
         return ("I", val)
     if isinstance(val, (float, Decimal)):
-        dn = _normalize_decimal(val)
+        dn = _to_exact_decimal(val)
         if dn is None:
             raise ValueError("Unsupported non-finite numeric value in unordered comparison.")
-        return ("F", dn)
+        return ("F", _canonical_decimal_key(dn))
     if isinstance(val, str):
         return ("S", val)
     if isinstance(val, dict):
@@ -296,7 +314,11 @@ def _is_valid_capture_value(val: Any, *, allow_float: bool = False) -> bool:
 
 def _verify_mock_calls(fix: dict[str, Any], obs: dict[str, Any], errors: list[str]) -> tuple[dict[str, int] | None, int]:
     """Verify declared mock reply consumption and reject non-zero calls to unmocked targets."""
-    obs_calls = _validate_observed_calls(obs.get("observed_calls"), errors)
+    if "observed_calls" in obs and obs["observed_calls"] is None:
+        errors.append("observed_calls must be a JSON object when provided.")
+        obs_calls: dict[str, int] | None = None
+    else:
+        obs_calls = _validate_observed_calls(obs.get("observed_calls"), errors)
     mocked_targets: set[str] = set()
     matched = 0
     for mock_obj in fix.get("mocks") or []:
@@ -615,6 +637,18 @@ def verify_trace_file(
     if not isinstance(trace, dict):
         return fail("Trace top-level value must be a JSON object.")
 
+    allowed_top_keys = frozenset({
+        "trace_version",
+        "spec_id",
+        "spec_sha256",
+        "adapter",
+        "resolved_adaptation_choices",
+        "cases",
+    })
+    extra_top = sorted(set(trace.keys()) - allowed_top_keys)
+    if extra_top:
+        return fail(f"Trace contains unsupported top-level key(s): {extra_top}.")
+
     is_v02 = spec["schema_version"] == "0.2"
     tv = trace.get("trace_version")
     allowed_tv = {"0.1", "0.2"} if is_v02 else {"0.1"}
@@ -638,6 +672,12 @@ def verify_trace_file(
     unknown_case_count = sum(1 for cid in cases if cid not in all_spec_fixture_ids)
     if unknown_case_count:
         return fail(f"Trace contains {unknown_case_count} unrecognized fixture case(s) not declared in spec.")
+    for cid, obs in cases.items():
+        if isinstance(obs, dict):
+            if "actual_output" in obs and "steps" in obs:
+                return fail(f"Trace case {cid!r} cannot contain both 'actual_output' and 'steps'.")
+            if "observed_calls" in obs and not isinstance(obs["observed_calls"], dict):
+                return fail(f"Trace case {cid!r} 'observed_calls' must be a JSON object when provided.")
 
     results: list[dict[str, Any]] = []
     for fix in brief["acceptance_fixtures"]:

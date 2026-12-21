@@ -16,7 +16,7 @@ import tempfile
 import time
 import unittest
 import urllib.request
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
@@ -57,7 +57,7 @@ class TestV021Hardening(unittest.TestCase):
             "print(f'PB_RC={r.returncode} PB_LEN={len(r.stdout)}')\n"
             "sys.exit(0 if r.returncode != 0 and r.stdout == '' else 91)\n"
         )
-        r_pb = run_cli("run-sandboxed", str(EXAMPLE_MT940), "--", sys.executable, "-c", pb_probe)
+        r_pb = run_cli("run-sandboxed", str(EXAMPLE_MT940), "--", "python3", "-c", pb_probe)
         self.assertEqual(r_pb.returncode, 0, msg=r_pb.stderr + r_pb.stdout)
         self.assertIn("PB_LEN=0", r_pb.stdout)
 
@@ -75,7 +75,7 @@ class TestV021Hardening(unittest.TestCase):
                 "        pass\n"
                 "print('SIGNAL_BLOCKED_OK')\n"
             )
-            r_sig = run_cli("run-sandboxed", str(EXAMPLE_MT940), "--", sys.executable, "-c", sig_probe)
+            r_sig = run_cli("run-sandboxed", str(EXAMPLE_MT940), "--", "python3", "-c", sig_probe)
             self.assertEqual(r_sig.returncode, 0, msg=r_sig.stderr + r_sig.stdout)
             self.assertIn("SIGNAL_BLOCKED_OK", r_sig.stdout)
             self.assertIsNone(outside.poll(), "Outside process must still be alive")
@@ -100,7 +100,7 @@ class TestV021Hardening(unittest.TestCase):
             "        pass\n"
             "print('TTY_BLOCKED_OK')\n"
         )
-        r_tty = run_cli("run-sandboxed", str(EXAMPLE_MT940), "--", sys.executable, "-c", tty_probe)
+        r_tty = run_cli("run-sandboxed", str(EXAMPLE_MT940), "--", "python3", "-c", tty_probe)
         self.assertEqual(r_tty.returncode, 0, msg=r_tty.stderr + r_tty.stdout)
         self.assertIn("TTY_BLOCKED_OK", r_tty.stdout)
 
@@ -116,7 +116,7 @@ class TestV021Hardening(unittest.TestCase):
             "        assert 'expect' not in st, st\n"
             "print('BRIEF_REDACTED_OK')\n"
         )
-        r_brief = run_cli("run-sandboxed", str(EXAMPLE_API), "--", sys.executable, "-c", brief_probe)
+        r_brief = run_cli("run-sandboxed", str(EXAMPLE_API), "--", "python3", "-c", brief_probe)
         self.assertEqual(r_brief.returncode, 0, msg=r_brief.stderr + r_brief.stdout)
         self.assertIn("BRIEF_REDACTED_OK", r_brief.stdout)
 
@@ -140,7 +140,7 @@ class TestV021Hardening(unittest.TestCase):
             "    time.sleep(0.05)\n"
             "sys.exit(94)\n"
         )
-        r_orph = run_cli("run-sandboxed", str(EXAMPLE_MT940), "--", sys.executable, "-c", orphan_probe)
+        r_orph = run_cli("run-sandboxed", str(EXAMPLE_MT940), "--", "python3", "-c", orphan_probe)
         self.assertEqual(r_orph.returncode, 0, msg=r_orph.stderr + r_orph.stdout)
         m_pid = re.search(r"ORPHAN_PID=(\d+)", r_orph.stdout)
         self.assertIsNotNone(m_pid, msg=r_orph.stdout)
@@ -161,6 +161,51 @@ class TestV021Hardening(unittest.TestCase):
                 pass
         self.assertFalse(alive, f"setsid() orphan pid {orphan_pid} survived run-sandboxed exit!")
 
+    def test_macos_survivor_selector_never_targets_unrelated_host_processes(self) -> None:
+        """P1.2: Unrelated host editors referencing workspace in argv/lsof must NEVER be signaled."""
+        run_id = "0123456789abcdef0123456789abcdef"
+        ws_path = "/var/folders/tmp/ghostspec-run-demo-xyz/workspace/app.py"
+        argv_rows = [
+            # Unrelated editor with workspace path in argv
+            (90123, 1, 90123, f"/usr/bin/vim {ws_path}"),
+            # Unrelated process that even mentions run_id in argv ONLY (not env!)
+            (90124, 1, 90124, f"/bin/echo GHOSTSPEC_SANDBOX_RUN_ID={run_id}"),
+            # Verified sandbox descendant via ppid/pgid tree
+            (90200, 90199, 90199, "/opt/homebrew/bin/python3 worker.py"),
+            # Verified setsid() double-forked orphan carrying exact per-run env token
+            (90201, 1, 90201, "/opt/homebrew/bin/python3 orphan.py"),
+            # Unrelated process with DIFFERENT run_id in env
+            (90202, 1, 90202, "/opt/homebrew/bin/python3 other.py"),
+        ]
+        env_rows = {
+            90123: f"/usr/bin/vim {ws_path} HOME=/Users/alice PATH=/usr/bin",
+            90124: f"/bin/echo GHOSTSPEC_SANDBOX_RUN_ID={run_id} HOME=/Users/alice",
+            90200: "/opt/homebrew/bin/python3 worker.py PATH=/usr/bin",
+            90201: f"/opt/homebrew/bin/python3 orphan.py HOME=/tmp/sc GHOSTSPEC_SANDBOX_RUN_ID={run_id}",
+            90202: "/opt/homebrew/bin/python3 other.py GHOSTSPEC_SANDBOX_RUN_ID=ffffffffffffffffffffffffffffffff",
+        }
+        selected = sandbox._select_macos_sandbox_survivors(
+            argv_rows, env_rows, run_id=run_id, exclude_pids={os.getpid()}, root_pid=90199
+        )
+        self.assertEqual(selected, {90200, 90201})
+        self.assertNotIn(90123, selected)
+        self.assertNotIn(90124, selected)
+        self.assertNotIn(90202, selected)
+
+        # Diagnostic lsof warning NEVER calls os.kill on unverified holder PIDs
+        err = io.StringIO()
+        fake_lsof = subprocess.CompletedProcess(["/usr/sbin/lsof"], 0, stdout="90123\n", stderr="")
+        with (
+            mock.patch.object(sandbox.Path, "exists", return_value=True),
+            mock.patch.object(sandbox.subprocess, "run", return_value=fake_lsof),
+            mock.patch.object(sandbox.os, "kill") as mock_kill,
+            redirect_stderr(err),
+        ):
+            sandbox._warn_unverified_macos_dir_holders(Path("/tmp"), exclude_pids={os.getpid()})
+        mock_kill.assert_not_called()
+        self.assertIn("90123", err.getvalue())
+        self.assertIn("skipping signal", err.getvalue())
+
     @unittest.skipIf(os.name == "nt", "POSIX sandbox staging & Grant Approval SHA binding")
     def test_grant_approval_sha_binds_command_timeout_and_staged_file_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -173,12 +218,16 @@ class TestV021Hardening(unittest.TestCase):
                 "--stage", f"{staged}:runner.py",
                 "--timeout", "30",
                 "--dry-run-grants",
-                "--", sys.executable, "runner.py",
+                "--", "python3", "runner.py",
             )
             self.assertEqual(r_dry.returncode, 0, msg=r_dry.stderr + r_dry.stdout)
             m = re.search(r"Grant Approval SHA:\s*([0-9a-f]{64})", r_dry.stdout)
             self.assertIsNotNone(m, msg=r_dry.stdout)
             sha = m.group(1)
+            # P2.4: On macOS, preview displays and binds the resolved interpreter path
+            if platform.system() == "Darwin":
+                resolved_py = sandbox._resolve_macos_python3_command(["python3", "runner.py"])[0]
+                self.assertIn(resolved_py, r_dry.stdout)
 
             # Matching everything passes dry-run
             r_same = run_cli(
@@ -187,9 +236,22 @@ class TestV021Hardening(unittest.TestCase):
                 "--timeout", "30",
                 "--require-grant-sha256", sha,
                 "--dry-run-grants",
-                "--", sys.executable, "runner.py",
+                "--", "python3", "runner.py",
             )
             self.assertEqual(r_same.returncode, 0, msg=r_same.stderr + r_same.stdout)
+
+            # Live macOS run with previewed Grant Approval SHA passes and prints identical Command
+            if platform.system() == "Darwin" and Path("/usr/bin/sandbox-exec").exists():
+                r_live = run_cli(
+                    "run-sandboxed", str(EXAMPLE_MT940),
+                    "--stage", f"{staged}:runner.py",
+                    "--timeout", "30",
+                    "--require-grant-sha256", sha,
+                    "--", "python3", "runner.py",
+                )
+                self.assertEqual(r_live.returncode, 0, msg=r_live.stderr + r_live.stdout)
+                self.assertIn("v1", r_live.stdout)
+                self.assertIn(f"Grant Approval SHA: {sha}", r_live.stderr)
 
             # Mutating staged file bytes MUST fail closed
             staged.write_text("print('v2-tampered')\n", encoding="utf-8")
@@ -199,7 +261,7 @@ class TestV021Hardening(unittest.TestCase):
                 "--timeout", "30",
                 "--require-grant-sha256", sha,
                 "--dry-run-grants",
-                "--", sys.executable, "runner.py",
+                "--", "python3", "runner.py",
             )
             self.assertEqual(r_mod_file.returncode, 2)
             staged.write_text("print('v1')\n", encoding="utf-8")
@@ -211,7 +273,7 @@ class TestV021Hardening(unittest.TestCase):
                 "--timeout", "31",
                 "--require-grant-sha256", sha,
                 "--dry-run-grants",
-                "--", sys.executable, "runner.py",
+                "--", "python3", "runner.py",
             )
             self.assertEqual(r_mod_to.returncode, 2)
 
@@ -222,7 +284,7 @@ class TestV021Hardening(unittest.TestCase):
                 "--timeout", "30",
                 "--require-grant-sha256", sha,
                 "--dry-run-grants",
-                "--", sys.executable, "runner.py", "--extra",
+                "--", "python3", "runner.py", "--extra",
             )
             self.assertEqual(r_mod_cmd.returncode, 2)
 
@@ -291,11 +353,122 @@ class TestV021Hardening(unittest.TestCase):
             rec_bad = verify.verify_trace_file(str(sp), str(tr_bad))
             self.assertEqual(rec_bad["status"], "FAIL", rec_bad)
 
-        # Extreme exponent DoS is rejected cleanly without hanging
+        # P1.1: >28 significant digits must NEVER round silently across exact_json, subset_json, unordered_json, or sequence!
+        d1 = Decimal("1.0000000000000000000000000001")
+        d1_trailing = Decimal("1.00000000000000000000000000010")
+        d2 = Decimal("1.0000000000000000000000000002")
+        self.assertTrue(verify._strict_equal(d1, d1_trailing, numeric_equiv=True))
+        self.assertTrue(verify._strict_equal(3, Decimal("3.0"), numeric_equiv=True))
+        self.assertFalse(verify._strict_equal(d1, d2, numeric_equiv=True))
+        self.assertFalse(verify._subset_match({"v": d1}, {"v": d2, "extra": 1}, numeric_equiv=True))
+        self.assertTrue(verify._subset_match({"v": d1}, {"v": d1_trailing, "extra": 1}, numeric_equiv=True))
+        self.assertFalse(verify._unordered_match([d1, Decimal("2")], [Decimal("2"), d2], numeric_equiv=True))
+        self.assertTrue(verify._unordered_match([d1, Decimal("2")], [Decimal("2.0"), d1_trailing], numeric_equiv=True))
+
+        # End-to-end verify_trace_file across exact_json, subset_json, unordered_json, and sequence with >28-digit Decimals
+        with tempfile.TemporaryDirectory() as td2:
+            td2_p = Path(td2)
+            sp2 = copy.deepcopy(spec)
+            f_seq = copy.deepcopy(f1)
+            f_seq["id"] = "F-1"
+            f_seq["steps"][0]["input"] = {"amount": d1}
+            f_seq["steps"][0]["expect"] = [{"at": ["body", "total"], "equals": d1}]
+            f_exact = {
+                "id": "F-2", "scenario": "29-digit exact_json", "operation": "create_document", "evidence": "contract_derived",
+                "given_input": {"v": d1}, "expected_output": {"total": d1}, "comparison": "exact_json", "must_not_happen": ["Rounds"],
+            }
+            f_sub = {
+                "id": "F-3", "scenario": "29-digit subset_json", "operation": "create_document", "evidence": "contract_derived",
+                "given_input": {"v": d1}, "expected_output": {"total": d1}, "comparison": "subset_json", "must_not_happen": ["Rounds"],
+            }
+            f_un = {
+                "id": "F-4", "scenario": "29-digit unordered_json", "operation": "create_document", "evidence": "contract_derived",
+                "given_input": {"v": d1}, "expected_output": {"items": [d1, Decimal("2")]}, "comparison": "unordered_json", "must_not_happen": ["Rounds"],
+            }
+            sp2["acceptance_fixtures"] = [f_seq, f_exact, f_sub, f_un]
+            sp2_path = td2_p / "prec29.ghostspec.json"
+            sp2_path.write_text(validator.dumps_json_exact(sp2, indent=2) + "\n", encoding="utf-8")
+            val2 = validator.validate_file_full(str(sp2_path))
+            self.assertEqual(val2["status"], "PASS", val2["findings"])
+
+            tr2_ok = td2_p / "tr2_ok.json"
+            base_cases2 = {
+                "F-1": {"steps": [{"op": f_seq["steps"][0]["op"], "input": {"amount": d1_trailing}, "response": {"body": {"total": d1_trailing}}}]},
+                "F-2": {"actual_output": {"total": d1_trailing}},
+                "F-3": {"actual_output": {"total": d1_trailing, "extra": "ok"}},
+                "F-4": {"actual_output": {"items": [Decimal("2.0"), d1_trailing]}},
+            }
+            tr2_ok.write_text(validator.dumps_json_exact({
+                "trace_version": "0.2", "spec_id": sp2["id"], "spec_sha256": val2["sha256"],
+                "adapter": "prec29-test/1.0", "cases": base_cases2,
+            }), encoding="utf-8")
+            self.assertEqual(verify.verify_trace_file(str(sp2_path), str(tr2_ok))["status"], "PASS")
+
+            # Mutating ANY of the 4 fixture modes from ...0001 to ...0002 MUST FAIL
+            for fid_mut, mut_case in (
+                ("F-1", {"steps": [{"op": f_seq["steps"][0]["op"], "input": {"amount": d1}, "response": {"body": {"total": d2}}}]}),
+                ("F-2", {"actual_output": {"total": d2}}),
+                ("F-3", {"actual_output": {"total": d2, "extra": "ok"}}),
+                ("F-4", {"actual_output": {"items": [Decimal("2"), d2]}}),
+            ):
+                bad_cases2 = copy.deepcopy(base_cases2)
+                bad_cases2[fid_mut] = mut_case
+                tr2_bad = td2_p / f"tr2_bad_{fid_mut}.json"
+                tr2_bad.write_text(validator.dumps_json_exact({
+                    "trace_version": "0.2", "spec_id": sp2["id"], "spec_sha256": val2["sha256"],
+                    "adapter": "prec29-test/1.0", "cases": bad_cases2,
+                }), encoding="utf-8")
+                rec_m = verify.verify_trace_file(str(sp2_path), str(tr2_bad))
+                self.assertEqual(rec_m["status"], "FAIL", msg=f"{fid_mut} must fail on 29th-digit mismatch: {rec_m}")
+
+        # P2.1: Small negative finite exponents (1e-309) PASS; huge positive (1e309) & extreme negative DoS (1e-1000000) FAIL
+        parsed_small = validator.load_json_strict('{"x": 1e-309}')
+        self.assertEqual(parsed_small["x"], Decimal("1e-309"))
         with self.assertRaises(ValueError):
             validator.load_json_strict('{"x": 1e99999}')
         with self.assertRaises(ValueError):
             validator.load_json_strict('{"x": 1e309}')
+        with self.assertRaises(ValueError):
+            validator.load_json_strict('{"x": 1e-1000000}')
+
+    def test_trace_v1_schema_parity_rejections(self) -> None:
+        """P2.2: verify rejects unknown top-level keys, dual actual_output+steps cases, and observed_calls: null."""
+        spec_mt = json.loads(EXAMPLE_MT940.read_text(encoding="utf-8"))
+        val = validator.validate_file_full(str(EXAMPLE_MT940))
+        base_cases = {fx["id"]: {"actual_output": fx["expected_output"]} for fx in spec_mt["acceptance_fixtures"]}
+        base_trace = {
+            "trace_version": "0.1",
+            "spec_id": spec_mt["id"],
+            "spec_sha256": val["sha256"],
+            "adapter": "parity-test/1.0",
+            "cases": base_cases,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tr = Path(td) / "trace.json"
+
+            # 1. Unknown top-level key rejected
+            bad_top = copy.deepcopy(base_trace)
+            bad_top["unexpected_field"] = "nope"
+            tr.write_text(json.dumps(bad_top), encoding="utf-8")
+            rec = verify.verify_trace_file(str(EXAMPLE_MT940), str(tr))
+            self.assertEqual(rec["status"], "FAIL")
+            self.assertIn("unsupported top-level", rec.get("error", ""))
+
+            # 2. Case containing BOTH actual_output and steps rejected
+            bad_dual = copy.deepcopy(base_trace)
+            bad_dual["cases"]["F-1"]["steps"] = [{"op": "convert", "input": {}, "response": {}}]
+            tr.write_text(json.dumps(bad_dual), encoding="utf-8")
+            rec2 = verify.verify_trace_file(str(EXAMPLE_MT940), str(tr))
+            self.assertEqual(rec2["status"], "FAIL")
+            self.assertIn("both 'actual_output' and 'steps'", rec2.get("error", ""))
+
+            # 3. observed_calls: null rejected
+            bad_obs = copy.deepcopy(base_trace)
+            bad_obs["cases"]["F-1"]["observed_calls"] = None
+            tr.write_text(json.dumps(bad_obs), encoding="utf-8")
+            rec3 = verify.verify_trace_file(str(EXAMPLE_MT940), str(tr))
+            self.assertEqual(rec3["status"], "FAIL")
+            self.assertIn("observed_calls", rec3.get("error", ""))
 
     def test_unified_validator_and_verifier_collection_limits(self) -> None:
         # 1. Sequence input arrays: 64, 65, 128 PASS both validate & verify; 129 FAILS both
@@ -402,7 +575,7 @@ class TestV021Hardening(unittest.TestCase):
                     "run-sandboxed", str(WALKTHROUGH_SPEC),
                     "--stage", f"{WALKTHROUGH_DIR / 'rebuilt'}:.",
                     "--keep-dir",
-                    "--", sys.executable, "run_tests.py", "--out", "trace.json",
+                    "--", "python3", "run_tests.py", "--out", "trace.json",
                 )
                 self.assertEqual(r_sb.returncode, 0, msg=r_sb.stderr + r_sb.stdout)
                 m_ws = re.search(r"Kept workspace dir:\s*(.+)", r_sb.stderr)
@@ -431,6 +604,27 @@ class TestV021Hardening(unittest.TestCase):
             self.assertTrue(rec["spec_sha256_bound"])
             self.assertEqual(rec["warnings"], [])
             self.assertEqual(rec["passed_count"], 2)
+            # P2.3: Walkthrough adapter preserves exact Decimal tokens (no float() conversion: 0.1+0.2 == 0.3, 3.50 exact)
+            trace_text = trace_ok.read_text(encoding="utf-8")
+            self.assertIn("0.3", trace_text)
+            self.assertIn("0.15", trace_text)
+            self.assertNotIn("0.30000000000000004", trace_text)
+            # Direct round-trip proof on high-precision .01 Decimal that float() would corrupt
+            hp_brief = td_p / "hp_brief.json"
+            hp_trace = td_p / "hp_trace.json"
+            hp_brief.write_text(json.dumps({
+                "spec_id": "csv-totals",
+                "resolved_adaptation_choices": {"rounding_mode": "half_up"},
+                "acceptance_fixtures": [{
+                    "id": "F-HP",
+                    "given_input": {"amounts": [100000000000000.00, 0.01]},
+                }],
+            }).replace("100000000000000.0", "100000000000000.00"), encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(WALKTHROUGH_DIR / "rebuilt" / "run_tests.py"), "--brief", str(hp_brief), "--out", str(hp_trace)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("100000000000000.01", hp_trace.read_text(encoding="utf-8"))
 
             # Negative demo: --break-avg fails verification
             trace_bad = td_p / "trace_bad.json"
@@ -469,10 +663,11 @@ class TestV021Hardening(unittest.TestCase):
             self.assertEqual(r_strict.returncode, 1, msg=r_strict.stderr)
 
     def test_cli_online_incomplete_verify_warnings_ssrf_proxy_and_stage_denylist(self) -> None:
-        # 1. validate --online prints [INCOMPLETE] on exit 3 (not [PASS])
+        # 1. validate --online emits consistent status=INCOMPLETE (local_status=PASS) in JSON & [INCOMPLETE] in text on exit 3
         fake_res = {
             "file": "demo.ghostspec.json",
-            "status": "PASS",
+            "status": "INCOMPLETE",
+            "local_status": "PASS",
             "sha256": "a" * 64,
             "schema_version": "0.2",
             "bytes": 1000,
@@ -494,11 +689,42 @@ class TestV021Hardening(unittest.TestCase):
             "online_incomplete": True,
         }
         buf = io.StringIO()
-        with mock.patch.object(cli, "validate_file_full", return_value=fake_res), redirect_stdout(buf):
+        with mock.patch.object(cli, "validate_file_full", return_value=copy.deepcopy(fake_res)), redirect_stdout(buf):
             rc = cli.main(["validate", "demo.ghostspec.json", "--online"])
         self.assertEqual(rc, 3)
         self.assertIn("[INCOMPLETE]", buf.getvalue())
         self.assertNotIn("[PASS]", buf.getvalue())
+
+        buf_json = io.StringIO()
+        with mock.patch.object(cli, "validate_file_full", return_value=copy.deepcopy(fake_res)), redirect_stdout(buf_json):
+            rc_j = cli.main(["validate", "demo.ghostspec.json", "--online", "--json"])
+        self.assertEqual(rc_j, 3)
+        parsed_j = json.loads(buf_json.getvalue())
+        self.assertEqual(parsed_j["status"], "INCOMPLETE")
+        self.assertEqual(parsed_j["local_status"], "PASS")
+        self.assertTrue(parsed_j["online_incomplete"])
+
+        # End-to-end validate_bytes_full with online=True + INCOMPLETE package report returns status=INCOMPLETE & local_status=PASS
+        with mock.patch.object(
+            validator,
+            "verify_packages_online",
+            return_value=([{"ecosystem": "pypi", "name": "httpx", "policy_result": "INCOMPLETE"}], []),
+        ):
+            res_inc = validator.validate_bytes_full(EXAMPLE_MT940.read_bytes(), online=True)
+        self.assertEqual(res_inc["status"], "INCOMPLETE")
+        self.assertEqual(res_inc["local_status"], "PASS")
+        self.assertTrue(res_inc["online_incomplete"])
+
+        # publish-static --online prints [INCOMPLETE] on stderr when returning exit 3
+        with tempfile.TemporaryDirectory() as td_pub:
+            err_pub = io.StringIO()
+            with (
+                mock.patch.object(cli, "verify_packages_online", return_value=([{"policy_result": "INCOMPLETE"}], [])),
+                redirect_stderr(err_pub),
+            ):
+                rc_pub = cli.main(["publish-static", str(EXAMPLE_MT940), "--out", str(Path(td_pub) / "out"), "--online"])
+            self.assertEqual(rc_pub, 3)
+            self.assertIn("[INCOMPLETE]", err_pub.getvalue())
 
         # 2. verify warns when spec_sha256 is omitted & surfaces manual prose negative count
         with tempfile.TemporaryDirectory() as td:

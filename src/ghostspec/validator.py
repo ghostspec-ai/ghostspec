@@ -376,7 +376,7 @@ def load_json_strict(raw_text: str) -> Any:
             val = Decimal(token)
         except InvalidOperation as exc:
             raise ValueError(f"Invalid JSON number: {token!r}") from exc
-        if not val.is_finite() or (val != 0 and abs(val.adjusted()) > 308):
+        if not val.is_finite() or (val != 0 and (val.adjusted() > 308 or val.adjusted() < -1000)):
             raise ValueError(f"Non-finite JSON number forbidden: {token!r}")
         return val
 
@@ -2029,12 +2029,13 @@ def validate_bytes_full(
             "path": "$",
             "message": f"{omitted} additional finding(s) omitted (cap={MAX_VALIDATION_FINDINGS}).",
         })
-    online_incomplete = bool(online and any(pr.get("policy_result") == "INCOMPLETE" for pr in pkg_reports))
-    status = "PASS" if not blocked else "FAIL"
+    local_status = "PASS" if not blocked else "FAIL"
+    online_incomplete = bool(online and local_status == "PASS" and any(pr.get("policy_result") == "INCOMPLETE" for pr in pkg_reports))
+    status = "INCOMPLETE" if online_incomplete else local_status
     byte_count = reported_bytes if (exceeded and reported_bytes is not None) else len(raw)
     return {
         "file": file_label, "sha256": sha256, "bytes": byte_count, "minified_bytes": minified_bytes,
-        "status": status, "block_count": len(blocked), "warn_count": len(warns),
+        "status": status, "local_status": local_status, "block_count": len(blocked), "warn_count": len(warns),
         "online_incomplete": online_incomplete,
         "findings": findings, "package_reports": pkg_reports,
         "_spec": spec if status == "PASS" else None,
@@ -2047,7 +2048,8 @@ def validate_file_full(path_str: str, online: bool = False) -> dict[str, Any]:
         raw, exceeded, actual_size = _read_bounded_with_size(path_str)
     except OSError as exc:
         return {
-            "file": path_str, "sha256": "UNREADABLE", "bytes": 0, "minified_bytes": None, "status": "FAIL",
+            "file": path_str, "sha256": "UNREADABLE", "bytes": 0, "minified_bytes": None,
+            "status": "FAIL", "local_status": "FAIL",
             "block_count": 1, "warn_count": 0, "online_incomplete": False,
             "findings": [{"severity": "BLOCK", "code": "IO_ERROR", "path": "$", "message": str(exc)}],
             "package_reports": [], "_spec": None, "_raw_bytes": None,

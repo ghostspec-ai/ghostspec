@@ -1,4 +1,4 @@
 interface:
   display_name: "Ghostspec Extract"
-  short_description: "Extract a scrubbed, local-only v0.1 Ghostspec from a repo you own"
-  default_prompt: "Use $ghostspec-extract to extract a scrubbed v0.1 Ghostspec from this local repository."
+  short_description: "Extract a scrubbed, local-only v0.2 Ghostspec (v0.1 also supported) from a repo you own"
+  default_prompt: "Use $ghostspec-extract to extract a scrubbed v0.2 Ghostspec (v0.1 also supported) from this local repository."

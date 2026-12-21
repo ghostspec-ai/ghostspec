@@ -14,6 +14,7 @@ import math
 import os
 import platform
 import re
+import secrets
 import select
 import selectors
 import shutil
@@ -1167,6 +1168,7 @@ def _run_supervised_process(
     env: dict[str, str],
     timeout: float,
     pass_fds: tuple[int, ...] = (),
+    out_pid: list[int] | None = None,
 ) -> int:
     """Run process in a dedicated session with single-owner nonblocking selector pipes (zero forwarding threads).
 
@@ -1188,6 +1190,8 @@ def _run_supervised_process(
             pass_fds=pass_fds,
             start_new_session=True,
         )
+        if out_pid is not None:
+            out_pid.append(proc.pid)
     except BaseException:
         sel.close()
         raise
@@ -1353,56 +1357,134 @@ def _run_supervised_process(
                     pass
 
 
-def _find_macos_sandbox_survivors(root_dir: Path, scratch_dir: Path, *, exclude_pids: set[int]) -> set[int]:
-    """Identify surviving UID-owned processes belonging to this macOS sandbox run (including setsid/double-fork orphans)."""
+_SANDBOX_RUN_ID_ENV = "GHOSTSPEC_SANDBOX_RUN_ID"
+
+
+def _select_macos_sandbox_survivors(
+    ps_argv_rows: list[tuple[int, int, int, str]],
+    ps_env_rows: dict[int, str],
+    *,
+    run_id: str,
+    exclude_pids: set[int],
+    root_pid: int | None = None,
+) -> set[int]:
+    """Select ONLY UID-owned PIDs with verified sandbox ownership (pgid/ppid tree or exact per-run env token).
+
+    Never matches workspace/scratch path strings in argv or lsof so unrelated host processes cannot be signaled.
+    """
+    env_marker = f"{_SANDBOX_RUN_ID_ENV}={run_id}"
+    children_by_ppid: dict[int, list[int]] = {}
+    pgid_by_pid: dict[int, int] = {}
+    argv_by_pid: dict[int, str] = {}
+    for pid, ppid, pgid, argv_only in ps_argv_rows:
+        children_by_ppid.setdefault(ppid, []).append(pid)
+        pgid_by_pid[pid] = pgid
+        argv_by_pid[pid] = argv_only
+
     survivors: set[int] = set()
+    if root_pid is not None:
+        # 1. Verified process-group / descendant-tree ownership
+        queue: list[int] = [root_pid]
+        seen: set[int] = {root_pid}
+        for pid, pgid in pgid_by_pid.items():
+            if pgid == root_pid and pid not in seen:
+                seen.add(pid)
+                queue.append(pid)
+        while queue:
+            cur = queue.pop()
+            if cur not in exclude_pids and cur in argv_by_pid:
+                survivors.add(cur)
+            for child in children_by_ppid.get(cur, ()):
+                if child not in seen:
+                    seen.add(child)
+                    queue.append(child)
+
+    # 2. Exact unguessable per-run environment token (isolated from argv) for setsid/double-fork orphans
+    for pid, argv_only in argv_by_pid.items():
+        if pid in exclude_pids or pid in survivors:
+            continue
+        full = ps_env_rows.get(pid)
+        if full is None or not full.startswith(argv_only):
+            continue
+        env_tail = full[len(argv_only):]
+        if env_marker in env_tail.split():
+            survivors.add(pid)
+    return survivors
+
+
+def _find_macos_sandbox_survivors(
+    run_id: str,
+    *,
+    exclude_pids: set[int],
+    root_pid: int | None = None,
+) -> set[int]:
+    """Query macOS ps for UID-owned processes with verified sandbox ownership."""
     uid_str = str(os.geteuid())
-    root_s = str(root_dir.resolve())
-    sc_s = str(scratch_dir.resolve())
-    marker = f"TMPDIR={sc_s}"
+    argv_rows: list[tuple[int, int, int, str]] = []
+    env_rows: dict[int, str] = {}
     try:
-        ps = subprocess.run(
+        ps_argv = subprocess.run(
+            ["/bin/ps", "-xww", "-u", uid_str, "-o", "pid=,ppid=,pgid=,command="],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        for line in ps_argv.stdout.splitlines():
+            parts = line.strip().split(None, 3)
+            if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit():
+                argv_rows.append((int(parts[0]), int(parts[1]), int(parts[2]), parts[3]))
+        ps_env = subprocess.run(
             ["/bin/ps", "-xEww", "-u", uid_str, "-o", "pid=,command="],
             capture_output=True,
             text=True,
             timeout=3.0,
             check=False,
         )
-        for line in ps.stdout.splitlines():
+        for line in ps_env.stdout.splitlines():
             parts = line.strip().split(None, 1)
             if len(parts) == 2 and parts[0].isdigit():
-                pid = int(parts[0])
-                if pid not in exclude_pids and (marker in parts[1] or root_s in parts[1]):
-                    survivors.add(pid)
+                env_rows[int(parts[0])] = parts[1]
+    except Exception:
+        return set()
+    return _select_macos_sandbox_survivors(
+        argv_rows,
+        env_rows,
+        run_id=run_id,
+        exclude_pids=exclude_pids,
+        root_pid=root_pid,
+    )
+
+
+def _warn_unverified_macos_dir_holders(root_dir: Path, *, exclude_pids: set[int]) -> None:
+    """Diagnostic-only check: warn without signaling if any unverified process references root_dir."""
+    if not Path("/usr/sbin/lsof").exists():
+        return
+    try:
+        ls = subprocess.run(
+            ["/usr/sbin/lsof", "-t", "+D", str(root_dir.resolve())],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        holders = sorted({int(s) for ln in ls.stdout.splitlines() if (s := ln.strip()).isdigit() and int(s) not in exclude_pids})
+        if holders:
+            print(
+                f"[ghostspec] Warning: unverified process(es) {holders} still reference sandbox directory {root_dir}; skipping signal.",
+                file=sys.stderr,
+            )
     except Exception:
         pass
-    if Path("/usr/sbin/lsof").exists():
-        try:
-            ls = subprocess.run(
-                ["/usr/sbin/lsof", "-t", "+D", root_s],
-                capture_output=True,
-                text=True,
-                timeout=3.0,
-                check=False,
-            )
-            for line in ls.stdout.splitlines():
-                s = line.strip()
-                if s.isdigit():
-                    pid = int(s)
-                    if pid not in exclude_pids:
-                        survivors.add(pid)
-        except Exception:
-            pass
-    return survivors
 
 
-def _reap_macos_sandbox_survivors(root_dir: Path, scratch_dir: Path) -> None:
-    """Terminate any orphaned/double-forked descendants launched inside this macOS Seatbelt run before workspace cleanup."""
+def _reap_macos_sandbox_survivors(root_dir: Path, run_id: str, *, root_pid: int | None = None) -> None:
+    """Terminate verified sandbox-owned survivors (including setsid/double-fork orphans) before workspace cleanup."""
     exclude = {os.getpid(), os.getppid()}
     for sig, wait_s in ((signal.SIGTERM, 0.25), (signal.SIGKILL, 0.5)):
-        pids = _find_macos_sandbox_survivors(root_dir, scratch_dir, exclude_pids=exclude)
+        pids = _find_macos_sandbox_survivors(run_id, exclude_pids=exclude, root_pid=root_pid)
         if not pids:
-            return
+            break
         for pid in pids:
             try:
                 os.kill(pid, sig)
@@ -1421,6 +1503,7 @@ def _reap_macos_sandbox_survivors(root_dir: Path, scratch_dir: Path) -> None:
             if not alive:
                 break
             time.sleep(0.02)
+    _warn_unverified_macos_dir_holders(root_dir, exclude_pids=exclude)
 
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1601,31 +1684,35 @@ def _resolve_macos_python3_command(command: list[str], *, current_python: str | 
     """On macOS Seatbelt, route bare `python3` to the invoking interpreter instead of Apple's /usr/bin/python3 xcrun shim.
 
     Keeps system directories first in PATH (`/usr/bin:/bin:...`) so no system tool can be shadowed by Homebrew.
-    Only substitutes when the invoking interpreter resolves inside Seatbelt's allowed read-only runtime roots.
+    Only substitutes when the invoking interpreter (or its base executable) resolves inside Seatbelt's allowed read-only runtime roots.
     """
     if not command or command[0] != "python3":
         return command
-    exe = sys.executable if current_python is None else current_python
-    if not exe:
-        return command
-    resolved = os.path.realpath(exe)
-    if resolved == "/usr/bin/python3":
-        return command
-    if not resolved.startswith(_MACOS_PYTHON_ALLOWED_PREFIXES) or resolved.startswith(_MACOS_PYTHON_DENIED_PREFIXES):
-        return command
-    try:
-        st = os.stat(resolved)
-    except OSError:
-        return command
-    if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o111):
-        return command
-    return [resolved, *command[1:]]
+    candidates = [current_python] if current_python is not None else [sys.executable, getattr(sys, "_base_executable", "")]
+    for exe in candidates:
+        if not exe:
+            continue
+        resolved = os.path.realpath(exe)
+        if resolved == "/usr/bin/python3":
+            continue
+        if not resolved.startswith(_MACOS_PYTHON_ALLOWED_PREFIXES) or resolved.startswith(_MACOS_PYTHON_DENIED_PREFIXES):
+            continue
+        try:
+            st = os.stat(resolved)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and (st.st_mode & 0o111):
+            return [resolved, *command[1:]]
+    return command
 
 
-def _default_sandbox_env(backend: str, scratch_str: str) -> dict[str, str]:
+def _default_sandbox_env(backend: str, scratch_str: str, *, run_id: str | None = None) -> dict[str, str]:
     if backend == "linux_bwrap":
         return {"PATH": "/usr/bin:/bin", "HOME": "/scratch", "TMPDIR": "/scratch", "LANG": "C.UTF-8"}
-    return {"PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "HOME": scratch_str, "TMPDIR": scratch_str, "LANG": "en_US.UTF-8"}
+    env = {"PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin", "HOME": scratch_str, "TMPDIR": scratch_str, "LANG": "en_US.UTF-8"}
+    if run_id:
+        env[_SANDBOX_RUN_ID_ENV] = run_id
+    return env
 
 
 def _check_grant_approval(
@@ -1696,6 +1783,7 @@ def run_sandboxed(
     if resolved is None:
         return 2
     backend, bwrap_bin = resolved
+    effective_command = _resolve_macos_python3_command(command) if backend == "macos_seatbelt" else list(command)
 
     brief = compile_behavioral_brief(spec, answers, spec_sha256=spec_sha256)
     home_roots = protected_home_roots(require_account_home=True)
@@ -1708,16 +1796,17 @@ def run_sandboxed(
             spec, brief, spec_sha256=spec_sha256, backend=backend,
             allow_localhost=allow_localhost, allow_isolated_loopback=allow_isolated_loopback,
             staged_summary=preview_staged, req_grant_norm=req_grant_norm,
-            command=command, timeout=timeout, staged_digests=preview_digests,
+            command=effective_command, timeout=timeout, staged_digests=preview_digests,
         )
         if grant_sha is None:
             return 2
         print(
             format_effective_grants(
-                spec, brief, None, None, home_roots, _default_sandbox_env(backend, "<scratch>"),
+                spec, brief, None, None, home_roots,
+                _default_sandbox_env(backend, "<scratch>", run_id="<per-run>" if backend == "macos_seatbelt" else None),
                 allow_localhost, staged_summary=preview_staged, dry_run=True,
                 backend=backend, allow_isolated_loopback=allow_isolated_loopback, grant_sha256=grant_sha,
-                command=command, timeout=timeout,
+                command=effective_command, timeout=timeout,
             ),
             file=sys.stdout,
             end="",
@@ -1732,12 +1821,14 @@ def run_sandboxed(
             spec, brief, spec_sha256=spec_sha256, backend=backend,
             allow_localhost=allow_localhost, allow_isolated_loopback=allow_isolated_loopback,
             staged_summary=pre_staged, req_grant_norm=req_grant_norm,
-            command=command, timeout=timeout, staged_digests=pre_digests,
+            command=effective_command, timeout=timeout, staged_digests=pre_digests,
         ) is None:
             return 2
 
     root_dir = Path(tempfile.mkdtemp(prefix=f"ghostspec-run-{spec['id']}-"))
     sc: Path | None = None
+    run_id = secrets.token_hex(16) if backend == "macos_seatbelt" else ""
+    spawned_pids: list[int] = []
     try:
         os.chmod(root_dir, 0o700)
         ws = root_dir / "workspace"
@@ -1752,7 +1843,7 @@ def run_sandboxed(
             spec, brief, spec_sha256=spec_sha256, backend=backend,
             allow_localhost=allow_localhost, allow_isolated_loopback=allow_isolated_loopback,
             staged_summary=staged_summary, req_grant_norm=req_grant_norm, after_staging=True,
-            command=command, timeout=timeout, staged_digests=staged_digests,
+            command=effective_command, timeout=timeout, staged_digests=staged_digests,
         )
         if grant_sha is None:
             return 2
@@ -1769,24 +1860,24 @@ def run_sandboxed(
             os.close(brief_fd)
 
         if backend == "macos_seatbelt":
-            clean_env = _default_sandbox_env(backend, str(sc.resolve()))
+            clean_env = _default_sandbox_env(backend, str(sc.resolve()), run_id=run_id)
             sb_path = root_dir / "policy.sb"
             sb_path.write_text(generate_seatbelt_profile(ws, sc, home_roots, allow_localhost=allow_localhost), encoding="utf-8")
             print(
                 format_effective_grants(
                     spec, brief, ws, sc, home_roots, clean_env, allow_localhost,
                     staged_summary=staged_summary, dry_run=False, backend=backend, grant_sha256=grant_sha,
-                    command=command, timeout=timeout,
+                    command=effective_command, timeout=timeout,
                 ),
                 file=sys.stderr,
                 end="",
             )
-            exec_cmd = _resolve_macos_python3_command(command)
             return _run_supervised_process(
-                ["/usr/bin/sandbox-exec", "-f", str(sb_path), *exec_cmd],
+                ["/usr/bin/sandbox-exec", "-f", str(sb_path), *effective_command],
                 cwd=str(ws.resolve()),
                 env=clean_env,
                 timeout=timeout,
+                out_pid=spawned_pids,
             )
 
         # Linux bubblewrap backend: verify complete production profile via /usr/bin/true probe BEFORE payload!
@@ -1844,8 +1935,8 @@ def run_sandboxed(
                 pass_fds=(seccomp_fd,),
             )
     finally:
-        if backend == "macos_seatbelt" and sc is not None:
-            _reap_macos_sandbox_survivors(root_dir, sc)
+        if backend == "macos_seatbelt" and sc is not None and run_id:
+            _reap_macos_sandbox_survivors(root_dir, run_id, root_pid=spawned_pids[0] if spawned_pids else None)
         if keep_dir:
             print(f"[ghostspec] Kept sandbox dir: {root_dir}", file=sys.stderr)
             print(f"[ghostspec] Kept workspace dir: {root_dir / 'workspace'}", file=sys.stderr)

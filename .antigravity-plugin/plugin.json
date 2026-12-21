@@ -20,7 +20,7 @@
   ],
   "suggestedPrompts": [
     "Use /ghostspec-discover to check if a Ghostspec already exists before building this utility.",
-    "Use /ghostspec-extract to extract a scrubbed v0.1 Ghostspec from this local repository.",
+    "Use /ghostspec-extract to extract a scrubbed v0.2 Ghostspec (v0.1 also supported) from this local repository.",
     "Use /ghostspec-adopt to safely validate, rebuild, and offline-verify this .ghostspec.json file."
   ]
 }

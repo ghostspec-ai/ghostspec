@@ -1,4 +1,4 @@
 interface:
   display_name: "Ghostspec Adopt"
-  short_description: "Validate, rebuild in Seatbelt/bwrap, and offline-verify a v0.1 spec"
+  short_description: "Validate, rebuild in Seatbelt/bwrap, and offline-verify a v0.2/v0.1 spec"
   default_prompt: "Use $ghostspec-adopt to safely validate, rebuild, and offline-verify this .ghostspec.json file."

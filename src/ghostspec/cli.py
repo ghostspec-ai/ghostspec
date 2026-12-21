@@ -101,11 +101,18 @@ def cmd_validate(args: argparse.Namespace) -> int:
     res = validate_file_full(args.file, online=args.online)
     res.pop("_spec", None)
     res.pop("_raw_bytes", None)
-    is_incomplete = bool(args.online and res["status"] == "PASS" and res.get("online_incomplete"))
+    is_incomplete = bool(
+        res["status"] == "INCOMPLETE"
+        or (args.online and res["status"] == "PASS" and res.get("online_incomplete"))
+    )
+    if is_incomplete:
+        res["local_status"] = res.get("local_status", "PASS")
+        res["status"] = "INCOMPLETE"
+        res["online_incomplete"] = True
     if args.json:
         print(dumps_json_exact(res, indent=2, ensure_ascii=False))
     else:
-        display_status = "INCOMPLETE" if is_incomplete else res["status"]
+        display_status = res["status"]
         min_s = (
             f", {res['minified_bytes']}/{MAX_MINIFIED_SPEC_BYTES} minified"
             if res.get("minified_bytes") is not None
@@ -123,10 +130,10 @@ def cmd_validate(args: argparse.Namespace) -> int:
                 f"  * PKG {pr['ecosystem']}:{pr['name']} -> policy={pr['policy_result']} "
                 f"(identity={pr['identity_status']}, advisories={pr['advisory_status']}, age={age_s}, osv={pr['osv_advisories']}, hooks={pr['install_scripts']})"
             )
-    if res["status"] != "PASS":
-        return 1
     if is_incomplete:
         return 3
+    if res["status"] != "PASS":
+        return 1
     return 0
 
 
@@ -393,7 +400,7 @@ def cmd_publish_static(args: argparse.Namespace) -> int:
             print(f"Refusing to publish spec failing online package check ({len(pkg_blocks)} block(s)).", file=sys.stderr)
             return 1
         if any(pr.get("policy_result") == "INCOMPLETE" for pr in pkg_reports):
-            print("Refusing to publish: online package verification was incomplete.", file=sys.stderr)
+            print("[INCOMPLETE] Refusing to publish: online package verification was incomplete.", file=sys.stderr)
             return 3
     try:
         info = publish_static_bundle(res["_spec"], res["_raw_bytes"], Path(args.out), force=args.force)
