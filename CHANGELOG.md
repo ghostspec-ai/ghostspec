@@ -2,7 +2,23 @@
 
 All notable changes to `ghostspec` are documented in this file.
 
-## [0.1.0] — Unreleased
+## [0.2.0] — Unreleased
+
+First-adopter release adding full native Windows support (all non-sandbox commands), the `v0.2` schema (100% backwards-compatible with `v0.1` specs), `ghostspec fmt`, split 64 KiB raw / 50 KB minified byte caps, full SHA-256 output, and expanded spec & publishing docs.
+
+### Added
+- **Full native Windows support (`#1`, `#2`, `#3`, `#5`):** Lazy `pwd` import in `sandbox.py`, safe Windows atomic output paths in `_fs.py` and `share.py` (rejecting symlinks, NTFS junctions/reparse points, UNC/device paths, and reserved names while keeping POSIX descriptor-pinned paths untouched), native Windows repo walker and trusted `git.exe` bounded runner in `extract-signals`, `O_BINARY` + reparse-point-safe `read_bounded` in `verify`/`validate`, OS classifiers in `pyproject.toml`, and a `test-windows` (`windows-latest`) GitHub Actions CI job. `run-sandboxed` exits cleanly on Windows with a WSL 2 `bubblewrap` message.
+- **`v0.2` Schema (`schemas/ghostspec-v0.2.schema.json`, 100% backwards-compatible with `v0.1`):**
+  - **Finite decimals in sequence fixture `Data` (`#7`):** Sequence `Data` scalars accept finite JSON numbers within `[-2^53+1, 2^53-1]` (e.g., `3.5`), graded with exact normalized `Decimal` equality across stacks (`3 == 3.0`, `-0.0 == 0.0`, zero `bool`/`int` coercion, `NaN`/`Infinity` forbidden). `v0.1` specs retain strict integer-only sequence `Data` and strict `int != float` checks.
+  - **Clearer `must_not_happen` forms (`#9`):** Added canonical `forbidden_key` and `forbidden_value` alongside existing `absent_key`, `differs_from`, and `calls_to` (plus a full pass/fail semantics table in `schemas/SPEC.md`).
+  - **Optional `values` enum array on `workflow.data_model[].fields[]` (`#12`):** Supports `1..25` enum strings (`1..60` chars each), rendered in `render` and `publish-static`.
+- **`ghostspec fmt` & split 64 KiB raw / 50 KB minified cap (`#6`):** Added compact-but-readable LF JSON formatter (`ghostspec fmt <spec> [-i | -o ...] [--minify] [--check]`). Raised raw transport cap to `65,536` bytes (64 KiB) while enforcing the `50,000`-byte (50 KB) cap on canonical minified UTF-8 JSON; `validate` reports both raw and minified sizes.
+
+### Changed & Fixed
+- **Accurate oversized file reporting & full SHA-256 on `validate` (`#4`, `#11`):** `validate` now reports actual file size and exact overage bytes on `SIZE_EXCEEDED`, never truncates sentinel values like `UNHASHED_OVERSIZED`, and prints the full 64-character SHA-256 directly on `PASS` for copy-paste into READMEs and `fetch --sha256`.
+- **Specification & publishing docs (`#5`, `#8`, `#9`, `#10`):** Defined `evidence` provenance values (`original_run`, `contract_derived`, `unspecified`) and exact `must_not_happen` semantics in `schemas/SPEC.md`; updated `docs/how-it-works.md` and `skills/ghostspec-extract/SKILL.md` to recommend `.gitattributes` (`*.ghostspec.json -text`), committed-blob hashing, PowerShell `Get-FileHash`, and live raw-URL verification.
+
+## [0.1.0] — 2026-12-20
 
 Initial public open-source release (`MIT`, Python 3.11+, zero third-party runtime dependencies).
 

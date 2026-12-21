@@ -1,7 +1,8 @@
-"""Deterministic offline trace grader (`ghostspec verify`) for v0.1 fixtures."""
+"""Deterministic offline trace grader (`ghostspec verify`) for v0.1 and v0.2 fixtures."""
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 import hashlib
 import math
 import re
@@ -61,7 +62,15 @@ def _check_trace_budget_and_surrogates(obj: Any) -> None:
                 stack.append((item, depth + 1))
 
 
-def _count_and_validate_seq_value(obj: Any, label: str, max_nodes: int, errors: list[str], *, strict_input: bool = False) -> int:
+def _count_and_validate_seq_value(
+    obj: Any,
+    label: str,
+    max_nodes: int,
+    errors: list[str],
+    *,
+    strict_input: bool = False,
+    allow_float_input: bool = False,
+) -> int:
     """Validate bounded structure on sequence step input/response without echoing raw trace keys."""
     nodes = 0
     stack: list[tuple[Any, int]] = [(obj, 0)]
@@ -84,7 +93,10 @@ def _count_and_validate_seq_value(obj: Any, label: str, max_nodes: int, errors: 
                 return nodes
             continue
         if isinstance(cur, float):
-            if strict_input or not math.isfinite(cur):
+            if not math.isfinite(cur):
+                errors.append(f"{label}: invalid float value.")
+                return nodes
+            if strict_input and (not allow_float_input or not (-MAX_SAFE_INT <= cur <= MAX_SAFE_INT)):
                 errors.append(f"{label}: invalid float value.")
                 return nodes
             continue
@@ -132,44 +144,67 @@ def _validate_observed_calls(obs_calls: Any, errors: list[str]) -> dict[str, int
     return clean
 
 
-def _strict_equal(a: Any, b: Any) -> bool:
-    """Strict JSON equality with zero bool/int or int/float coercion."""
+def _normalize_decimal(val: int | float) -> Decimal | None:
+    if is_strict_bool(val):
+        return None
+    if isinstance(val, float) and not math.isfinite(val):
+        return None
+    try:
+        d = Decimal(str(val))
+    except (InvalidOperation, ValueError):
+        return None
+    if not d.is_finite():
+        return None
+    return Decimal(0) if d == 0 else d.normalize()
+
+
+def _strict_equal(a: Any, b: Any, *, numeric_equiv: bool = False) -> bool:
+    """Strict JSON equality with zero bool/int coercion; optional v0.2 Decimal numeric equivalence (3 == 3.0)."""
     if is_strict_bool(a) or is_strict_bool(b):
         return is_strict_bool(a) and is_strict_bool(b) and a == b
     if a is None or b is None:
         return a is None and b is None
+    if numeric_equiv and isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        da = _normalize_decimal(a)
+        db = _normalize_decimal(b)
+        return da is not None and db is not None and da == db
     if type(a) is not type(b):
         return False
     if isinstance(a, (int, float, str)):
         return a == b
     if isinstance(a, list):
-        return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b))
+        return len(a) == len(b) and all(_strict_equal(x, y, numeric_equiv=numeric_equiv) for x, y in zip(a, b))
     if isinstance(a, dict):
-        return set(a.keys()) == set(b.keys()) and all(_strict_equal(a[k], b[k]) for k in a)
+        return set(a.keys()) == set(b.keys()) and all(_strict_equal(a[k], b[k], numeric_equiv=numeric_equiv) for k in a)
     return False
 
 
-def _subset_match(expected: Any, actual: Any) -> bool:
+def _subset_match(expected: Any, actual: Any, *, numeric_equiv: bool = False) -> bool:
     if isinstance(expected, dict):
         if not isinstance(actual, dict):
             return False
         for k, ev in expected.items():
-            if k not in actual or not _subset_match(ev, actual[k]):
+            if k not in actual or not _subset_match(ev, actual[k], numeric_equiv=numeric_equiv):
                 return False
         return True
     if isinstance(expected, list):
         if not isinstance(actual, list) or len(expected) != len(actual):
             return False
-        return all(_subset_match(ev, av) for ev, av in zip(expected, actual))
-    return _strict_equal(expected, actual)
+        return all(_subset_match(ev, av, numeric_equiv=numeric_equiv) for ev, av in zip(expected, actual))
+    return _strict_equal(expected, actual, numeric_equiv=numeric_equiv)
 
 
-def _canonical_unordered_key(val: Any) -> Any:
+def _canonical_unordered_key(val: Any, *, numeric_equiv: bool = False) -> Any:
     """Build a strictly typed, hashable canonical key for O(N log N) unordered JSON multiset comparison."""
     if is_strict_bool(val):
         return ("B", val)
     if val is None:
         return ("N", None)
+    if numeric_equiv and isinstance(val, (int, float)):
+        dn = _normalize_decimal(val)
+        if dn is None:
+            raise ValueError("Unsupported non-finite numeric value in unordered comparison.")
+        return ("NUM", dn)
     if is_strict_int(val):
         return ("I", val)
     if isinstance(val, float):
@@ -177,26 +212,26 @@ def _canonical_unordered_key(val: Any) -> Any:
     if isinstance(val, str):
         return ("S", val)
     if isinstance(val, dict):
-        return ("D", tuple(sorted((k, _canonical_unordered_key(v)) for k, v in val.items())))
+        return ("D", tuple(sorted((k, _canonical_unordered_key(v, numeric_equiv=numeric_equiv)) for k, v in val.items())))
     if isinstance(val, list):
         if len(val) > MAX_UNORDERED_LIST_LEN:
             raise ValueError(f"unordered_json list exceeds maximum size ({MAX_UNORDERED_LIST_LEN}).")
-        return ("L", tuple(sorted((_canonical_unordered_key(x) for x in val), key=repr)))
+        return ("L", tuple(sorted((_canonical_unordered_key(x, numeric_equiv=numeric_equiv) for x in val), key=repr)))
     raise ValueError("Unsupported JSON value type in unordered comparison.")
 
 
-def _unordered_match(expected: Any, actual: Any) -> bool:
+def _unordered_match(expected: Any, actual: Any, *, numeric_equiv: bool = False) -> bool:
     if isinstance(expected, dict):
         if not isinstance(actual, dict) or set(expected.keys()) != set(actual.keys()):
             return False
-        return all(_unordered_match(expected[k], actual[k]) for k in expected)
+        return all(_unordered_match(expected[k], actual[k], numeric_equiv=numeric_equiv) for k in expected)
     if isinstance(expected, list):
         if not isinstance(actual, list) or len(expected) != len(actual):
             return False
         if len(expected) > MAX_UNORDERED_LIST_LEN:
             raise ValueError(f"unordered_json list exceeds maximum size ({MAX_UNORDERED_LIST_LEN}).")
-        return _canonical_unordered_key(expected) == _canonical_unordered_key(actual)
-    return _strict_equal(expected, actual)
+        return _canonical_unordered_key(expected, numeric_equiv=numeric_equiv) == _canonical_unordered_key(actual, numeric_equiv=numeric_equiv)
+    return _strict_equal(expected, actual, numeric_equiv=numeric_equiv)
 
 
 def _resolve_selector(root: Any, selector: list[str | int]) -> tuple[bool, Any]:
@@ -223,9 +258,11 @@ def _format_target_key(target: dict[str, str]) -> str:
     return f"cli:{target['cli']}"
 
 
-def _is_valid_capture_value(val: Any) -> bool:
+def _is_valid_capture_value(val: Any, *, allow_float: bool = False) -> bool:
     if is_strict_int(val):
         return -MAX_SAFE_INT <= val <= MAX_SAFE_INT
+    if allow_float and isinstance(val, float):
+        return math.isfinite(val) and (-MAX_SAFE_INT <= val <= MAX_SAFE_INT)
     if isinstance(val, str):
         return CAPTURE_ID_RE.fullmatch(val) is not None
     return False
@@ -253,7 +290,7 @@ def _verify_mock_calls(fix: dict[str, Any], obs: dict[str, Any], errors: list[st
     return obs_calls, matched
 
 
-def _grade_single_call(fix: dict[str, Any], obs: Any) -> dict[str, Any]:
+def _grade_single_call(fix: dict[str, Any], obs: Any, *, numeric_equiv: bool = False) -> dict[str, Any]:
     fid = fix["id"]
     evidence = fix.get("evidence", "unspecified")
     errors: list[str] = []
@@ -275,12 +312,12 @@ def _grade_single_call(fix: dict[str, Any], obs: Any) -> dict[str, Any]:
         else:
             errors.append("exact_bytes requires UTF-8 string expected_output and actual_output.")
     elif comp == "exact_json":
-        matched = _strict_equal(expected, actual)
+        matched = _strict_equal(expected, actual, numeric_equiv=numeric_equiv)
     elif comp == "subset_json":
-        matched = _subset_match(expected, actual)
+        matched = _subset_match(expected, actual, numeric_equiv=numeric_equiv)
     elif comp == "unordered_json":
         try:
-            matched = _unordered_match(expected, actual)
+            matched = _unordered_match(expected, actual, numeric_equiv=numeric_equiv)
         except ValueError as exc:
             errors.append(str(exc))
 
@@ -308,6 +345,8 @@ def _grade_sequence_step(
     captures: dict[str, Any],
     seq_nodes: int,
     errors: list[str],
+    *,
+    is_v02: bool = False,
 ) -> tuple[int, int, bool]:
     if not isinstance(rec_st, dict) or not {"op", "input", "response"}.issubset(rec_st.keys()):
         errors.append(f"step[{snum}]: recorded step must include keys 'op', 'input', 'response'.")
@@ -316,7 +355,12 @@ def _grade_sequence_step(
         errors.append(f"step[{snum}]: op did not match expected operation {exp_st['op']!r}.")
 
     seq_nodes += _count_and_validate_seq_value(
-        rec_st["input"], f"step[{snum}].input", max(1, MAX_DATA_NODES_PER_SEQUENCE - seq_nodes), errors, strict_input=True
+        rec_st["input"],
+        f"step[{snum}].input",
+        max(1, MAX_DATA_NODES_PER_SEQUENCE - seq_nodes),
+        errors,
+        strict_input=True,
+        allow_float_input=is_v02,
     )
     seq_nodes += _count_and_validate_seq_value(
         rec_st["response"], f"step[{snum}].response", max(1, MAX_DATA_NODES_PER_SEQUENCE - seq_nodes), errors, strict_input=False
@@ -341,11 +385,11 @@ def _grade_sequence_step(
                 else:
                     expected_input[inj["key"]] = captures[src_name]
             if not missing_cap:
-                if not _strict_equal(expected_input, rec_st["input"]):
+                if not _strict_equal(expected_input, rec_st["input"], numeric_equiv=is_v02):
                     errors.append(f"step[{snum}]: recorded step input did not match spec input + injected captures.")
                 else:
                     checks += 1
-    elif not _strict_equal(expected_input, rec_st["input"]):
+    elif not _strict_equal(expected_input, rec_st["input"], numeric_equiv=is_v02):
         errors.append(f"step[{snum}]: recorded step input did not match spec input.")
     else:
         checks += 1
@@ -355,7 +399,7 @@ def _grade_sequence_step(
         ok_path, actual_val = _resolve_selector(resp, exp_chk["at"])
         if not ok_path:
             errors.append(f"step[{snum}].expect[{ei}]: selector {exp_chk['at']!r} not found in response.")
-        elif not _strict_equal(actual_val, exp_chk["equals"]):
+        elif not _strict_equal(actual_val, exp_chk["equals"], numeric_equiv=is_v02):
             errors.append(f"step[{snum}].expect[{ei}]: value at {exp_chk['at']!r} did not strictly match expected value.")
         else:
             checks += 1
@@ -364,8 +408,8 @@ def _grade_sequence_step(
         ok_path, cap_val = _resolve_selector(resp, bnd["at"])
         if not ok_path:
             errors.append(f"step[{snum}].bind[{bnd['as']!r}]: selector {bnd['at']!r} not found in response.")
-        elif not _is_valid_capture_value(cap_val):
-            errors.append(f"step[{snum}].bind[{bnd['as']!r}]: captured value must be a safe integer or ASCII identifier (1..64 chars).")
+        elif not _is_valid_capture_value(cap_val, allow_float=is_v02):
+            errors.append(f"step[{snum}].bind[{bnd['as']!r}]: captured value must be a safe number or ASCII identifier (1..64 chars).")
         else:
             captures[bnd["as"]] = cap_val
     return seq_nodes, checks, False
@@ -376,28 +420,32 @@ def _grade_sequence_negatives(
     rec_steps: list[Any],
     obs_calls: dict[str, int] | None,
     errors: list[str],
+    *,
+    is_v02: bool = False,
 ) -> int:
     checked = 0
     for ni, neg in enumerate(negatives):
         if len(errors) >= MAX_ERRORS_PER_CASE:
             break
-        if "absent_key" in neg:
+        if "absent_key" in neg or "forbidden_key" in neg:
+            key_field = "forbidden_key" if "forbidden_key" in neg else "absent_key"
             step_rec = rec_steps[neg["step"] - 1]
             resp = step_rec.get("response") if isinstance(step_rec, dict) else None
             ok_p, parent = _resolve_selector(resp, neg["parent"])
             if not ok_p or not isinstance(parent, dict):
                 errors.append(f"negative[{ni}]: parent selector {neg['parent']!r} on step {neg['step']} did not resolve to an object.")
-            elif neg["absent_key"] in parent:
-                errors.append(f"negative[{ni}]: forbidden key {neg['absent_key']!r} was present on step {neg['step']}.")
+            elif neg[key_field] in parent:
+                errors.append(f"negative[{ni}]: forbidden key {neg[key_field]!r} was present on step {neg['step']}.")
             else:
                 checked += 1
-        elif "differs_from" in neg:
+        elif "differs_from" in neg or "forbidden_value" in neg:
+            val_field = "forbidden_value" if "forbidden_value" in neg else "differs_from"
             step_rec = rec_steps[neg["step"] - 1]
             resp = step_rec.get("response") if isinstance(step_rec, dict) else None
             ok_p, val = _resolve_selector(resp, neg["at"])
             if not ok_p:
-                errors.append(f"negative[{ni}]: selector {neg['at']!r} missing on step {neg['step']} (missing path fails differs_from).")
-            elif _strict_equal(val, neg["differs_from"]):
+                errors.append(f"negative[{ni}]: selector {neg['at']!r} missing on step {neg['step']} (missing path fails {val_field}).")
+            elif _strict_equal(val, neg[val_field], numeric_equiv=is_v02):
                 errors.append(f"negative[{ni}]: value at {neg['at']!r} on step {neg['step']} matched forbidden value.")
             else:
                 checked += 1
@@ -412,7 +460,7 @@ def _grade_sequence_negatives(
     return checked
 
 
-def _grade_sequence(fix: dict[str, Any], obs: Any) -> dict[str, Any]:
+def _grade_sequence(fix: dict[str, Any], obs: Any, *, is_v02: bool = False) -> dict[str, Any]:
     fid = fix["id"]
     evidence = fix.get("evidence", "unspecified")
     errors: list[str] = []
@@ -440,14 +488,16 @@ def _grade_sequence(fix: dict[str, Any], obs: Any) -> dict[str, Any]:
         if len(errors) >= MAX_ERRORS_PER_CASE:
             errors.append(f"Stopped after {MAX_ERRORS_PER_CASE} error(s) in sequence.")
             break
-        seq_nodes, step_checks, exceeded_nodes = _grade_sequence_step(idx + 1, exp_st, rec_st, captures, seq_nodes, errors)
+        seq_nodes, step_checks, exceeded_nodes = _grade_sequence_step(
+            idx + 1, exp_st, rec_st, captures, seq_nodes, errors, is_v02=is_v02
+        )
         checks_passed += step_checks
         if exceeded_nodes:
             break
 
     obs_calls, mock_checks = _verify_mock_calls(fix, obs, errors)
     checks_passed += mock_checks
-    negatives_checked = _grade_sequence_negatives(fix["must_not_happen"], rec_steps, obs_calls, errors)
+    negatives_checked = _grade_sequence_negatives(fix["must_not_happen"], rec_steps, obs_calls, errors, is_v02=is_v02)
 
     return {
         "id": fid,
@@ -542,9 +592,12 @@ def verify_trace_file(
     if not isinstance(trace, dict):
         return fail("Trace top-level value must be a JSON object.")
 
+    is_v02 = spec["schema_version"] == "0.2"
     tv = trace.get("trace_version")
-    if tv != "0.1":
-        return fail(f"Unsupported trace_version (expected '0.1', got {type(tv).__name__}).")
+    allowed_tv = {"0.1", "0.2"} if is_v02 else {"0.1"}
+    if not isinstance(tv, str) or tv not in allowed_tv:
+        expected_s = "'0.1' or '0.2'" if is_v02 else "'0.1'"
+        return fail(f"Unsupported trace_version (expected {expected_s}, got {type(tv).__name__}).")
     if trace.get("spec_id") != spec["id"]:
         return fail(f"Trace spec_id did not match expected spec {spec['id']!r}.")
     adapter = trace.get("adapter")
@@ -576,7 +629,11 @@ def verify_trace_file(
                 "errors": [f"Active fixture {fid!r} missing from trace cases."],
             })
             continue
-        results.append(_grade_sequence(fix, cases[fid]) if "steps" in fix else _grade_single_call(fix, cases[fid]))
+        results.append(
+            _grade_sequence(fix, cases[fid], is_v02=is_v02)
+            if "steps" in fix
+            else _grade_single_call(fix, cases[fid], numeric_equiv=is_v02)
+        )
 
     passed_count = sum(1 for r in results if r["status"] == "PASS")
     failed_count = len(results) - passed_count

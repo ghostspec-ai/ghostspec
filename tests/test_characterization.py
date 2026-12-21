@@ -516,7 +516,11 @@ class TestCharacterizationBaseline(unittest.TestCase):
         )
         data_files = pyproject["tool"]["setuptools"]["data-files"]
         expected_data = {
-            "share/ghostspec/schemas": ["schemas/ghostspec-v0.1.schema.json", "schemas/SPEC.md"],
+            "share/ghostspec/schemas": [
+                "schemas/ghostspec-v0.1.schema.json",
+                "schemas/ghostspec-v0.2.schema.json",
+                "schemas/SPEC.md",
+            ],
             "share/ghostspec/skills/ghostspec-adopt": ["skills/ghostspec-adopt/SKILL.md"],
             "share/ghostspec/skills/ghostspec-discover": ["skills/ghostspec-discover/SKILL.md"],
             "share/ghostspec/skills/ghostspec-extract": ["skills/ghostspec-extract/SKILL.md"],

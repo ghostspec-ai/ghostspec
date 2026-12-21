@@ -170,7 +170,7 @@ class TestFetchSpec(unittest.TestCase):
             return resp
 
         opener.open = spy  # type: ignore[method-assign]
-        with self.assertRaisesRegex(ValueError, "exceeds the 50000-byte spec limit"):
+        with self.assertRaisesRegex(ValueError, f"exceeds the {MAX_SPEC_BYTES}-byte spec limit"):
             fetch_spec(URL, hashlib.sha256(big).hexdigest(), self.out, opener=opener)
         self.assertEqual(resp_holder[0].consumed, MAX_SPEC_BYTES + 1)
         self.assertEqual(list(self.td.iterdir()), [])
@@ -325,7 +325,7 @@ class TestDownloadOverRealSocket(unittest.TestCase):
         self.assertEqual([p for p, _ in _LocalHandler.hits], ["/redirect"])
 
     def test_streamed_oversize_aborts(self) -> None:
-        with self.assertRaisesRegex(ValueError, "exceeds the 50000-byte spec limit"):
+        with self.assertRaisesRegex(ValueError, f"exceeds the {MAX_SPEC_BYTES}-byte spec limit"):
             download_bounded(f"{self.base}/big", timeout=5.0, opener=self.opener)
 
 

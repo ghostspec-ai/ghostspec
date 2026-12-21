@@ -1,6 +1,6 @@
 {
   "name": "ghostspec",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Discover, extract, validate, rebuild, and offline-verify portable Ghostspec v0.1 behavioral specifications without sharing private source code or secrets.",
   "author": {
     "name": "Ghostspec contributors"

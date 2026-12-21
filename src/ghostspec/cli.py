@@ -1,10 +1,12 @@
-"""Ghostspec v0.1 CLI entrypoint."""
+"""Ghostspec v0.2 CLI entrypoint (supports schema_version 0.1 and 0.2)."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,8 +16,16 @@ from ._fs import write_atomic_file_nofollow
 from .fetch import DEFAULT_FETCH_TIMEOUT_SECS, fetch_spec
 from .sandbox import compile_behavioral_brief, run_sandboxed
 from .scrubber import extract_signals, scrub_file, scrub_structured_json
-from .share import publish_static_bundle, render_markdown
-from .validator import check_json_budget, load_json_strict, read_bounded, validate_file_full, verify_packages_online
+from .share import format_spec_json, publish_static_bundle, render_markdown
+from .validator import (
+    MAX_MINIFIED_SPEC_BYTES,
+    MAX_RAW_SPEC_BYTES,
+    check_json_budget,
+    load_json_strict,
+    read_bounded,
+    validate_file_full,
+    verify_packages_online,
+)
 from .verify import error_receipt, verify_trace_file
 
 
@@ -93,7 +103,15 @@ def cmd_validate(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(res, indent=2, allow_nan=False))
     else:
-        print(f"[{res['status']}] {res['file']} ({res['bytes']} bytes, sha256:{res['sha256'][:12]}) — {res['block_count']} block(s), {res['warn_count']} warning(s)")
+        min_s = (
+            f", {res['minified_bytes']}/{MAX_MINIFIED_SPEC_BYTES} minified"
+            if res.get("minified_bytes") is not None
+            else ""
+        )
+        print(
+            f"[{res['status']}] {res['file']} ({res['bytes']} bytes{min_s}, sha256:{res['sha256']}) — "
+            f"{res['block_count']} block(s), {res['warn_count']} warning(s)"
+        )
         for f in res["findings"]:
             print(f"  - {f['severity']} [{f['code']}] {f['path']}: {f['message']}")
         for pr in res["package_reports"]:
@@ -273,6 +291,70 @@ def cmd_render(args: argparse.Namespace) -> int:
     return 0
 
 
+MAX_FMT_INPUT_BYTES = 262_144
+
+
+def cmd_fmt(args: argparse.Namespace) -> int:
+    if args.in_place and args.output:
+        return _emit_error(ValueError("Cannot combine --in-place and --output."))
+    try:
+        raw, exceeded = read_bounded(args.file, max_bytes=MAX_FMT_INPUT_BYTES, label="Spec path")
+        if exceeded:
+            raise ValueError(f"Input file exceeds {MAX_FMT_INPUT_BYTES} bytes formatting limit.")
+        parsed = load_json_strict(raw.decode("utf-8"))
+        check_json_budget(parsed)
+    except (ValueError, OSError, UnicodeDecodeError, RecursionError) as exc:
+        return _emit_error(exc)
+
+    try:
+        formatted = format_spec_json(parsed, minify=args.minify)
+        formatted_bytes = formatted.encode("utf-8")
+    except (ValueError, UnicodeEncodeError) as exc:
+        return _emit_error(ValueError(f"Could not encode formatted JSON as strict UTF-8: {exc}"))
+
+    if args.check:
+        if raw == formatted_bytes:
+            return 0
+        print(
+            f"[ghostspec] {args.file} needs formatting ({len(raw)} -> {len(formatted_bytes)} bytes).",
+            file=sys.stderr,
+        )
+        return 1
+
+    target_str = args.file if args.in_place else args.output
+    if target_str:
+        write_mode = 0o644
+        if args.in_place and os.name != "nt":
+            try:
+                st = os.lstat(target_str)
+                if stat.S_ISREG(st.st_mode):
+                    write_mode = stat.S_IMODE(st.st_mode) & 0o777
+            except OSError:
+                pass
+        try:
+            write_atomic_file_nofollow(Path(target_str), formatted_bytes, mode=write_mode, force=True, create_parents=True)
+        except (ValueError, OSError) as exc:
+            return _emit_error(exc)
+        min_len = len(json.dumps(parsed, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+        budget_note = (
+            f"within {MAX_RAW_SPEC_BYTES}-byte raw & {MAX_MINIFIED_SPEC_BYTES}-byte minified limits"
+            if len(formatted_bytes) <= MAX_RAW_SPEC_BYTES and min_len <= MAX_MINIFIED_SPEC_BYTES
+            else f"raw {len(formatted_bytes)}/{MAX_RAW_SPEC_BYTES}, minified {min_len}/{MAX_MINIFIED_SPEC_BYTES}"
+        )
+        print(
+            f"[ghostspec] Formatted {target_str}: {len(raw)} -> {len(formatted_bytes)} bytes ({budget_note}).",
+            file=sys.stderr,
+        )
+    else:
+        buf = getattr(sys.stdout, "buffer", None)
+        if buf is not None:
+            buf.write(formatted_bytes)
+            buf.flush()
+        else:
+            sys.stdout.write(formatted)
+    return 0
+
+
 def cmd_publish_static(args: argparse.Namespace) -> int:
     _emit_share_intent_reminder()
     # Step 1: Single-read offline validation first (never sends package names before local gates pass)
@@ -314,17 +396,17 @@ def main(argv: list[str] | None = None) -> int:
         passthrough_cmd = raw_argv[sep + 1 :]
         raw_argv = raw_argv[:sep]
 
-    ap = argparse.ArgumentParser(prog="ghostspec", description="Ghostspec v0.1 — Share what works.")
+    ap = argparse.ArgumentParser(prog="ghostspec", description="Ghostspec v0.2 — Share what works.")
     ap.add_argument("--version", action="version", version=f"ghostspec {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_val = sub.add_parser("validate", help="Validate canonical Ghostspec v0.1 + fail-closed security gates")
+    p_val = sub.add_parser("validate", help="Validate canonical Ghostspec v0.1/v0.2 + fail-closed security gates")
     p_val.add_argument("file")
     p_val.add_argument("--online", action="store_true", help="Verify reference packages live via fixed registries + OSV.dev")
     p_val.add_argument("--json", action="store_true")
     p_val.set_defaults(func=cmd_validate)
 
-    p_fet = sub.add_parser("fetch", help="Download a published spec over https (no redirects, 50,000 bytes / 50 KB cap) and write it only if its SHA-256 matches")
+    p_fet = sub.add_parser("fetch", help="Download a published spec over https (no redirects, 65,536 bytes / 64 KiB raw cap) and write it only if its SHA-256 matches")
     p_fet.add_argument("url", help="https:// URL of the hosted .ghostspec.json")
     p_fet.add_argument("--sha256", required=True, help="Expected SHA-256 (64 hex) shown next to the spec; mismatch writes nothing")
     p_fet.add_argument("-o", "--output", required=True, help="New local destination file")
@@ -356,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
     p_br.set_defaults(func=cmd_compile_brief)
 
     p_ver = sub.add_parser("verify", help="Deterministically grade an adopter JSON observation trace offline against active fixtures")
-    p_ver.add_argument("file", help="Validated Ghostspec v0.1 JSON file")
+    p_ver.add_argument("file", help="Validated Ghostspec v0.1 or v0.2 JSON file")
     p_ver.add_argument("trace", help="Adopter JSON trace file (<= 2 MiB)")
     p_ver.add_argument("--answers", default="", help="JSON string or file path with adaptation_slot answers")
     p_ver.add_argument("--json", action="store_true")
@@ -378,6 +460,14 @@ def main(argv: list[str] | None = None) -> int:
     p_ren.add_argument("file")
     p_ren.add_argument("-o", "--output", default="")
     p_ren.set_defaults(func=cmd_render)
+
+    p_fmt = sub.add_parser("fmt", help="Format a .ghostspec.json into a compact, readable layout (LF line endings) to save byte budget")
+    p_fmt.add_argument("file")
+    p_fmt.add_argument("-i", "--in-place", action="store_true", help="Atomically rewrite the file in place")
+    p_fmt.add_argument("-o", "--output", default="", help="Write formatted output to a file path")
+    p_fmt.add_argument("--minify", action="store_true", help="Emit minimal JSON with no extra whitespace")
+    p_fmt.add_argument("--check", action="store_true", help="Exit 1 if the file is not already canonically formatted")
+    p_fmt.set_defaults(func=cmd_fmt)
 
     p_pub = sub.add_parser("publish-static", help="Validate, privacy-scrub, and generate atomic static sharing bundle (index.html, JSON, SPEC.md, SHA256SUMS)")
     p_pub.add_argument("file")

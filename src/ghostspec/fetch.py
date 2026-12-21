@@ -21,7 +21,7 @@ from typing import Any
 
 from . import __version__
 from ._fs import write_atomic_file_nofollow
-from .validator import _NO_REDIRECT_OPENER, BLOCKED_TLDS, MAX_SPEC_BYTES, is_ip_literal
+from .validator import _NO_REDIRECT_OPENER, BLOCKED_TLDS, MAX_RAW_SPEC_BYTES, is_ip_literal
 
 DEFAULT_FETCH_TIMEOUT_SECS = 15.0
 MAX_FETCH_TIMEOUT_SECS = 120.0
@@ -96,7 +96,7 @@ def download_bounded(
     *,
     timeout: float,
     opener: Any = None,
-    max_bytes: int = MAX_SPEC_BYTES,
+    max_bytes: int = MAX_RAW_SPEC_BYTES,
 ) -> bytes:
     """GET `url` with a plain User-Agent, refusing redirects, non-200 statuses, and bodies over `max_bytes`.
 

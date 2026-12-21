@@ -35,6 +35,9 @@ jobs:
           s01 = json.loads(pathlib.Path("schemas/ghostspec-v0.1.schema.json").read_text())
           v01 = jsonschema.Draft202012Validator(s01)
           jsonschema.Draft202012Validator.check_schema(s01)
+          s02 = json.loads(pathlib.Path("schemas/ghostspec-v0.2.schema.json").read_text())
+          v02 = jsonschema.Draft202012Validator(s02)
+          jsonschema.Draft202012Validator.check_schema(s02)
           ex_mt = json.loads(pathlib.Path("examples/amex-to-mt940.ghostspec.json").read_text())
           ex_auth = json.loads(pathlib.Path("examples/browser-auth-token-service.ghostspec.json").read_text())
           ex_api = json.loads(pathlib.Path("examples/stateful-review-api.ghostspec.json").read_text())
@@ -45,15 +48,16 @@ jobs:
           bad_bytes = copy.deepcopy(ex_mt)
           bad_bytes["acceptance_fixtures"][0]["comparison"] = "exact_bytes"
           bad_bytes["acceptance_fixtures"][0]["expected_output"] = {"not": "string"}
-          assert list(v01.iter_errors(bad_bytes)), "schema must reject non-string exact_bytes expected_output"
+          assert list(v01.iter_errors(bad_bytes)), "v0.1 schema must reject non-string exact_bytes expected_output"
 
           bad_ver = copy.deepcopy(ex_mt)
           bad_ver["schema_version"] = "0.2"
-          assert list(v01.iter_errors(bad_ver)), "schema must reject unsupported schema_version"
+          assert list(v01.iter_errors(bad_ver)), "v0.1 schema must reject schema_version 0.2"
+          v02.validate(bad_ver)
 
           bad_mock_ext = copy.deepcopy(ex_mt)
           bad_mock_ext["acceptance_fixtures"][0]["mock_external"] = {}
-          assert list(v01.iter_errors(bad_mock_ext)), "schema must reject unsupported mock_external"
+          assert list(v01.iter_errors(bad_mock_ext)), "v0.1 schema must reject unsupported mock_external"
 
           short_ok = copy.deepcopy(ex_mt)
           short_ok["id"] = "hl"
@@ -61,7 +65,7 @@ jobs:
           for bad_id in ("a", "-a", "a-"):
               bad_short = copy.deepcopy(ex_mt)
               bad_short["id"] = bad_id
-              assert list(v01.iter_errors(bad_short)), f"schema must reject invalid id {bad_id!r}"
+              assert list(v01.iter_errors(bad_short)), f"v0.1 schema must reject invalid id {bad_id!r}"
 
           camel = copy.deepcopy(ex_api)
           camel["acceptance_fixtures"][0]["steps"][0]["input"] = {"reviewId": "r-1", "pullRequest": {"baseRef": "main"}}
@@ -70,8 +74,25 @@ jobs:
           v01.validate(camel)
           bad_op = copy.deepcopy(ex_api)
           bad_op["acceptance_fixtures"][0]["steps"][0]["op"] = "createReview"
-          assert list(v01.iter_errors(bad_op)), "schema must reject camelCase op"
-          print("Schema parity OK (valid + invalid cases)")
+          assert list(v01.iter_errors(bad_op)), "v0.1 schema must reject camelCase op"
+
+          # v0.1 stays strict: rejects floats, forbidden_key, and field values
+          v01_float = copy.deepcopy(ex_api)
+          v01_float["acceptance_fixtures"][0]["steps"][0]["expect"].append({"at": ["body", "guestAvg"], "equals": 3.5})
+          assert list(v01.iter_errors(v01_float)), "v0.1 schema must reject float in sequence Data"
+
+          # v0.2 accepts finite decimals, forbidden_key/forbidden_value, and enum values
+          v02_ok = copy.deepcopy(ex_api)
+          v02_ok["schema_version"] = "0.2"
+          v02_ok["acceptance_fixtures"][0]["steps"][0]["expect"].append({"at": ["body", "guestAvg"], "equals": 3.5})
+          v02_ok["acceptance_fixtures"][0]["must_not_happen"].append({"step": 1, "parent": ["body"], "forbidden_key": "rawToken"})
+          v02_ok["acceptance_fixtures"][0]["must_not_happen"].append({"step": 1, "at": ["body", "guestAvg"], "forbidden_value": 0.0})
+          v02_ok["workflow"]["data_model"][0]["fields"].append({"name": "status", "type": "enum", "values": ["open", "closed"]})
+          v02.validate(v02_ok)
+          bad_vals = copy.deepcopy(v02_ok)
+          bad_vals["workflow"]["data_model"][0]["fields"][-1]["values"] = []
+          assert list(v02.iter_errors(bad_vals)), "v0.2 schema must reject empty field values array"
+          print("Schema parity OK (v0.1 + v0.2 valid + invalid cases)")
           PY
       - name: Build wheel & sdist, run twine check, and smoke-test clean venv install
         run: |
@@ -93,6 +114,7 @@ jobs:
                   "licenses/LICENSE",
                   "ghostspec/py.typed",
                   "share/ghostspec/schemas/ghostspec-v0.1.schema.json",
+                  "share/ghostspec/schemas/ghostspec-v0.2.schema.json",
                   "share/ghostspec/schemas/SPEC.md",
                   "share/ghostspec/skills/ghostspec-adopt/SKILL.md",
                   "share/ghostspec/skills/ghostspec-discover/SKILL.md",
@@ -122,6 +144,26 @@ jobs:
           python-version: "3.12"
       - name: Run unit, conformance, and live Seatbelt test suite
         run: PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+  test-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Run native Windows test suite and CLI smoke tests
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "src"
+          python -m unittest discover -s tests -p "test_validator.py" -v
+          python -m unittest discover -s tests -p "test_v020_features.py" -v
+          python -m ghostspec.cli --version
+          python -m ghostspec.cli validate examples/amex-to-mt940.ghostspec.json
+          python -m ghostspec.cli scrub examples/amex-to-mt940.ghostspec.json
+          python -m ghostspec.cli extract-signals .
+          python -m ghostspec.cli extract-signals . --include-excerpts | Out-Null
 
   test-linux-sandbox:
     strategy:

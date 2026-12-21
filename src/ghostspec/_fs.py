@@ -1,4 +1,4 @@
-"""Descriptor-pinned, symlink-safe atomic filesystem helpers (POSIX macOS & Linux)."""
+"""Descriptor-pinned, symlink-safe atomic filesystem helpers (POSIX macOS & Linux, plus safe Windows fallback)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,148 @@ _LINUX_SYS_RENAMEAT2 = {
     "aarch64": 276,
     "arm64": 276,
 }
+_WIN_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_WIN_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def is_windows_reparse_or_symlink(st: os.stat_result) -> bool:
+    """Return True if `st` represents a symlink or Windows NTFS junction/reparse point."""
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _WIN_REPARSE_ATTR)
+
+
+def _check_windows_component(comp: str, target: Path, *, is_leaf: bool) -> None:
+    if not comp or comp in (".", "..") or "/" in comp or "\\" in comp:
+        raise ValueError(f"Invalid output path component {comp!r}: {target}")
+    if any(ord(ch) < 0x20 for ch in comp) or ":" in comp:
+        raise ValueError(f"Invalid characters in Windows output path component {comp!r}: {target}")
+    if is_leaf and (comp.endswith(".") or comp.endswith(" ")):
+        raise ValueError(f"Invalid trailing dot/space in Windows output leaf name {comp!r}: {target}")
+    stem = comp.split(".", 1)[0].rstrip(" ").upper()
+    if stem in _WIN_RESERVED_NAMES:
+        raise ValueError(f"Refusing Windows reserved device name {comp!r} in output path: {target}")
+
+
+def validate_windows_filename(comp: str, target: Path, *, is_leaf: bool = True) -> None:
+    _check_windows_component(comp, target, is_leaf=is_leaf)
+
+
+def prepare_windows_parent_dir(target: Path, *, create_missing: bool = False) -> tuple[Path, str]:
+    """Validate target path on Windows (rejecting '..', UNC/device paths, reserved names, and symlink/reparse ancestors).
+
+    Creates missing parent directories when `create_missing=True` and returns `(abs_parent, leaf_name)`.
+    """
+    raw_str = str(target)
+    if raw_str.startswith(("\\\\", "//")):
+        raise ValueError(f"UNC and device output paths are not allowed: {target}")
+    if ".." in target.parts:
+        raise ValueError(f"Parent traversal '..' is not allowed in output path: {target}")
+    leaf = target.name
+    _check_windows_component(leaf, target, is_leaf=True)
+
+    abs_target = Path(os.path.abspath(raw_str))
+    abs_parent = abs_target.parent
+    drive = abs_parent.drive
+    if not drive or drive.startswith("\\\\") or not abs_parent.root:
+        raise ValueError(f"Unsupported Windows output path: {target}")
+
+    cur = Path(drive + abs_parent.root)
+    for comp in abs_parent.parts[1:]:
+        if comp in ("", "."):
+            continue
+        _check_windows_component(comp, target, is_leaf=False)
+        cur = cur / comp
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            if not create_missing:
+                raise ValueError(f"Output parent directory does not exist: {abs_parent}") from None
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(cur)
+            try:
+                st = os.lstat(cur)
+            except OSError as exc:
+                raise ValueError(f"Could not create output parent component {comp!r}: {exc}") from exc
+        except OSError as exc:
+            raise ValueError(f"Could not inspect output parent component {comp!r}: {exc}") from exc
+        if is_windows_reparse_or_symlink(st) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"Refusing symlink, junction, or non-directory ancestor {comp!r} in output path: {target}")
+    return abs_parent, leaf
+
+
+def _check_existing_windows_regular(target: Path, out_path: Path, *, force: bool) -> None:
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return
+    if is_windows_reparse_or_symlink(st) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing non-regular destination (symlink, junction, directory, or device): {out_path}")
+    if not force:
+        raise ValueError(f"Destination {out_path} already exists (pass --force to replace).")
+
+
+def _write_atomic_file_windows(
+    out_path: Path,
+    data: bytes,
+    *,
+    force: bool = True,
+    create_parents: bool = False,
+    prefix: str = ".ghostspec-tmp-",
+) -> None:
+    abs_parent, leaf = prepare_windows_parent_dir(out_path, create_missing=create_parents)
+    target = abs_parent / leaf
+    _check_existing_windows_regular(target, out_path, force=force)
+
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    tmp_path: Path | None = None
+    fd: int | None = None
+    for _ in range(16):
+        cand = abs_parent / f"{prefix}{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(str(cand), open_flags, 0o600)
+            tmp_path = cand
+            break
+        except FileExistsError:
+            continue
+    if fd is None or tmp_path is None:
+        raise OSError("Could not allocate exclusive temporary output file.")
+
+    committed = False
+    try:
+        try:
+            write_all_fd(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        if force:
+            _check_existing_windows_regular(target, out_path, force=True)
+            os.replace(str(tmp_path), str(target))
+            committed = True
+        else:
+            try:
+                os.link(str(tmp_path), str(target))
+                committed = True
+            except FileExistsError as exc:
+                raise ValueError(f"Destination {out_path} already exists (pass --force to replace).") from exc
+            except OSError as exc:
+                if exc.errno not in {errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EINVAL, errno.EXDEV}:
+                    raise
+                try:
+                    os.rename(str(tmp_path), str(target))
+                    committed = True
+                except FileExistsError as exc2:
+                    raise ValueError(f"Destination {out_path} already exists (pass --force to replace).") from exc2
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
+    finally:
+        if not committed:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
 
 
 def write_all_fd(fd: int, data: bytes) -> None:
@@ -262,6 +404,10 @@ def write_atomic_file_nofollow(
     substitute the staged source entry between write/fchmod/fsync and commit, and only cleans up
     entries created by this invocation.
     """
+    if os.name == "nt":
+        _write_atomic_file_windows(out_path, data, force=force, create_parents=create_parents, prefix=prefix)
+        return
+
     parent_fd, leaf, _abs_parent = open_pinned_parent_dir(out_path, create_missing=create_parents)
     stage_dir: str | None = None
     stage_fd: int | None = None

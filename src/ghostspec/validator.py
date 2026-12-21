@@ -1,4 +1,4 @@
-"""Canonical Ghostspec v0.1 deterministic validator, hygiene checker, and package triage."""
+"""Canonical Ghostspec v0.1 / v0.2 deterministic validator, hygiene checker, and package triage."""
 
 from __future__ import annotations
 
@@ -18,7 +18,12 @@ import urllib.parse
 import urllib.request
 from typing import Any, Iterator
 
-MAX_SPEC_BYTES = 50_000
+from ._fs import is_windows_reparse_or_symlink
+
+MAX_RAW_SPEC_BYTES = 65_536
+MAX_MINIFIED_SPEC_BYTES = 50_000
+MAX_SPEC_BYTES = MAX_RAW_SPEC_BYTES
+SUPPORTED_SCHEMA_VERSIONS = frozenset({"0.1", "0.2"})
 MAX_JSON_DEPTH = 32
 MAX_SPEC_JSON_NODES = 20_000
 MAX_VALIDATION_FINDINGS = 200
@@ -214,17 +219,22 @@ def is_valid_package_name(ecosystem: str, name: Any) -> bool:
     return True
 
 
-def read_bounded(
+def _read_bounded_with_size(
     path_str: str,
     max_bytes: int = MAX_SPEC_BYTES,
     *,
     nofollow: bool = False,
     label: str = "Path",
-) -> tuple[bytes, bool]:
-    """Non-blocking regular-file bounded read (prevents FIFO hangs and oversized reads)."""
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+) -> tuple[bytes, bool, int]:
+    """Non-blocking regular-file bounded read returning `(data, exceeded, actual_size)` without unbounded reads."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     if nofollow:
-        flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        else:
+            st_l = os.lstat(path_str)
+            if is_windows_reparse_or_symlink(st_l) or not stat.S_ISREG(st_l.st_mode):
+                raise OSError(f"{label} must be a regular file (symlinks, junctions, and special files forbidden).")
     fd = os.open(path_str, flags)
     try:
         st = os.fstat(fd)
@@ -240,9 +250,24 @@ def read_bounded(
             chunks.append(chunk)
             total += len(chunk)
         data = b"".join(chunks)
-        return data, len(data) > max_bytes
+        actual_size = max(st.st_size, len(data))
+        return data, len(data) > max_bytes, actual_size
     finally:
         os.close(fd)
+
+
+def read_bounded(
+    path_str: str,
+    max_bytes: int = MAX_SPEC_BYTES,
+    *,
+    nofollow: bool = False,
+    label: str = "Path",
+) -> tuple[bytes, bool]:
+    """Non-blocking regular-file bounded read (prevents FIFO hangs and oversized reads)."""
+    data, exceeded, _actual_size = _read_bounded_with_size(
+        path_str, max_bytes=max_bytes, nofollow=nofollow, label=label
+    )
+    return data, exceeded
 
 
 def check_json_budget(obj: Any, max_depth: int = MAX_JSON_DEPTH, max_nodes: int = MAX_SPEC_JSON_NODES) -> None:
@@ -363,10 +388,22 @@ def check_text_hygiene(text: str, location: str) -> list[dict[str, str]]:
     return findings
 
 
-def check_raw_bytes(raw_bytes: bytes, exceeded: bool) -> tuple[str | None, list[dict[str, str]]]:
+def check_raw_bytes(
+    raw_bytes: bytes,
+    exceeded: bool,
+    *,
+    reported_bytes: int | None = None,
+) -> tuple[str | None, list[dict[str, str]]]:
     findings: list[dict[str, str]] = []
-    if exceeded or len(raw_bytes) > MAX_SPEC_BYTES:
-        findings.append(_finding("SIZE_EXCEEDED", "$", f"Spec exceeds {MAX_SPEC_BYTES} bytes limit."))
+    if exceeded or len(raw_bytes) > MAX_RAW_SPEC_BYTES:
+        if reported_bytes is not None and reported_bytes > MAX_RAW_SPEC_BYTES:
+            msg = (
+                f"Spec is {reported_bytes} bytes, exceeding the {MAX_RAW_SPEC_BYTES}-byte raw limit "
+                f"by {reported_bytes - MAX_RAW_SPEC_BYTES} bytes."
+            )
+        else:
+            msg = f"Spec exceeds {MAX_RAW_SPEC_BYTES}-byte raw limit."
+        findings.append(_finding("SIZE_EXCEEDED", "$", msg))
         return None, findings
     try:
         text = raw_bytes.decode("utf-8")
@@ -383,14 +420,15 @@ SAFE_DISPLAY_SCHEMA_KEYS = frozenset({
     "external_domains", "domain", "purpose", "required", "auth_type", "local_services", "protocol",
     "reference_packages", "ecosystem", "name", "capability_role", "note", "reason", "env_vars", "secret",
     "intent", "problem", "target_user", "outcomes", "non_goals", "workflow", "user_stories", "actor",
-    "action", "outcome", "steps", "data_model", "entity", "fields", "type", "invariants", "relationships",
+    "action", "outcome", "steps", "data_model", "entity", "fields", "type", "values", "invariants", "relationships",
     "ui_or_interface", "slot", "variants", "option", "interface", "kind", "views_or_commands", "inputs",
     "outputs", "states", "visual_notes", "gotchas", "surface", "symptom", "root_cause", "rule",
     "manifest_refs", "security_invariants", "adaptation_slots", "question", "options", "default",
     "allow_custom", "affects", "acceptance_fixtures", "scenario", "evidence", "applies_when", "equals",
     "operation", "input", "input_encoding", "given_input", "expected_output", "comparison",
     "must_not_happen", "reset", "mocks", "target", "replies", "op", "inject",
-    "key", "from", "bind", "as", "at", "expect", "step", "parent", "absent_key", "differs_from",
+    "key", "from", "bind", "as", "at", "expect", "step", "parent",
+    "absent_key", "forbidden_key", "differs_from", "forbidden_value",
     "calls_to", "count", "service", "cli",
 })
 _SAFE_PATH_SCHEMA_KEYS = SAFE_DISPLAY_SCHEMA_KEYS
@@ -455,18 +493,20 @@ def is_valid_data_key(v: Any) -> bool:
     return isinstance(v, str) and DATA_KEY_RE.fullmatch(v) is not None
 
 
-def is_valid_scalar(v: Any) -> bool:
+def is_valid_scalar(v: Any, *, allow_float: bool = False) -> bool:
     if v is None or is_strict_bool(v):
         return True
     if is_strict_int(v):
         return -MAX_SAFE_INT <= v <= MAX_SAFE_INT
+    if allow_float and isinstance(v, float):
+        return math.isfinite(v) and (-MAX_SAFE_INT <= v <= MAX_SAFE_INT)
     if isinstance(v, str):
         return len(v) <= 240
     return False
 
 
-def validate_data_value(val: Any, path: str, err_fn: Any) -> int:
-    """Validate bounded v0.1 Data value (depth <=8, <=1024 nodes, ID object keys, safe ints); return node count."""
+def validate_data_value(val: Any, path: str, err_fn: Any, *, allow_float: bool = False) -> int:
+    """Validate bounded Data value (depth <=8, <=1024 nodes, ID object keys, safe ints/finite v0.2 floats); return node count."""
     count = 0
 
     def walk(v: Any, p: str, depth: int) -> None:
@@ -478,7 +518,7 @@ def validate_data_value(val: Any, path: str, err_fn: Any) -> int:
         if depth > MAX_DATA_DEPTH:
             err_fn(p, f"Data value exceeds max depth {MAX_DATA_DEPTH}")
             return
-        if is_valid_scalar(v):
+        if is_valid_scalar(v, allow_float=allow_float):
             return
         if isinstance(v, list):
             if len(v) > 128:
@@ -500,7 +540,10 @@ def validate_data_value(val: Any, path: str, err_fn: Any) -> int:
                 if count > MAX_DATA_NODES_PER_VALUE:
                     return
             return
-        err_fn(p, f"Invalid Data value type {type(v).__name__} (floats and >240-char strings forbidden in sequence Data)")
+        if allow_float:
+            err_fn(p, f"Invalid Data value type {type(v).__name__} (non-finite numbers, out-of-range numbers, and >240-char strings forbidden in sequence Data)")
+        else:
+            err_fn(p, f"Invalid Data value type {type(v).__name__} (floats and >240-char strings forbidden in v0.1 sequence Data; use schema_version '0.2' for finite decimals)")
 
     walk(val, path, 0)
     return count
@@ -772,7 +815,13 @@ def _validate_adaptation_slots(slots: Any, err: Any) -> dict[str, dict[str, Any]
     return slot_meta
 
 
-def _validate_workflow(wf: Any, slot_meta: dict[str, dict[str, Any]], err: Any) -> None:
+def _validate_workflow(
+    wf: Any,
+    slot_meta: dict[str, dict[str, Any]],
+    err: Any,
+    *,
+    schema_version: str = "0.1",
+) -> None:
     if not _has_keys(wf, {"user_stories", "data_model", "ui_or_interface"}):
         err("$.workflow", "workflow must have exact keys: user_stories, data_model, ui_or_interface")
         return
@@ -804,12 +853,19 @@ def _validate_workflow(wf: Any, slot_meta: dict[str, dict[str, Any]], err: Any) 
             else:
                 for j, fld in enumerate(dm["fields"]):
                     fp = f"{p}.fields[{j}]"
-                    if not _has_keys(fld, {"name", "type"}, {"invariants"}):
+                    opt_field_keys = {"invariants", "values"} if schema_version == "0.2" else {"invariants"}
+                    if not _has_keys(fld, {"name", "type"}, opt_field_keys):
                         err(fp, "field has invalid keys")
                         continue
                     _check_str_fields(fld, fp, (("name", 1, 60), ("type", 1, 60)), err)
                     if "invariants" in fld and not is_str_len(fld["invariants"], 0, 200):
                         err(f"{fp}.invariants", "invariants must be string <=200 chars")
+                    if "values" in fld and (
+                        not isinstance(fld["values"], list)
+                        or not (1 <= len(fld["values"]) <= 25)
+                        or not all(is_str_len(val_item, 1, 60) for val_item in fld["values"])
+                    ):
+                        err(f"{fp}.values", "values must be array of 1..25 strings (1..60 chars each)")
             if "relationships" in dm and (not isinstance(dm["relationships"], list) or len(dm["relationships"]) > 10 or not all(is_str_len(r, 1, 160) for r in dm["relationships"])):
                 err(f"{p}.relationships", "relationships must be array <=10 strings")
 
@@ -887,7 +943,10 @@ def _validate_sequence_fixture(
     seen_targets: set[str],
     seq_nodes: int,
     err: Any,
+    *,
+    schema_version: str = "0.1",
 ) -> None:
+    allow_float = schema_version == "0.2"
     if fix["reset"] != "fresh":
         err(f"{p}.reset", f"sequence reset must be 'fresh', got {fix['reset']!r}")
     steps = fix["steps"]
@@ -904,7 +963,7 @@ def _validate_sequence_fixture(
                 continue
             if not is_valid_id(st["op"]):
                 err(f"{sp}.op", f"Invalid step op identifier: {st['op']!r}")
-            seq_nodes += validate_data_value(st["input"], f"{sp}.input", err)
+            seq_nodes += validate_data_value(st["input"], f"{sp}.input", err, allow_float=allow_float)
 
             if "inject" in st:
                 injs = st["inject"]
@@ -943,7 +1002,7 @@ def _validate_sequence_fixture(
                         err(ep, "expect item must have exact keys: at, equals")
                         continue
                     validate_selector(exp["at"], f"{ep}.at", err)
-                    seq_nodes += validate_data_value(exp["equals"], f"{ep}.equals", err)
+                    seq_nodes += validate_data_value(exp["equals"], f"{ep}.equals", err, allow_float=allow_float)
 
             if "bind" in st:
                 binds = st["bind"]
@@ -977,18 +1036,20 @@ def _validate_sequence_fixture(
             err(np, "structured negative must be an object")
             continue
         nkeys = set(neg.keys())
-        if nkeys == {"step", "parent", "absent_key"}:
+        if nkeys == {"step", "parent", "absent_key"} or (schema_version == "0.2" and nkeys == {"step", "parent", "forbidden_key"}):
+            key_field = "forbidden_key" if "forbidden_key" in nkeys else "absent_key"
             if not is_strict_int(neg["step"]) or not (1 <= neg["step"] <= max(step_count, 1)):
                 err(f"{np}.step", f"step must be integer 1..{step_count}")
             validate_selector(neg["parent"], f"{np}.parent", err)
-            if not is_valid_data_key(neg["absent_key"]):
-                err(f"{np}.absent_key", f"Invalid absent_key dataKey: {neg['absent_key']!r}")
-        elif nkeys == {"step", "at", "differs_from"}:
+            if not is_valid_data_key(neg[key_field]):
+                err(f"{np}.{key_field}", f"Invalid {key_field} dataKey: {neg[key_field]!r}")
+        elif nkeys == {"step", "at", "differs_from"} or (schema_version == "0.2" and nkeys == {"step", "at", "forbidden_value"}):
+            val_field = "forbidden_value" if "forbidden_value" in nkeys else "differs_from"
             if not is_strict_int(neg["step"]) or not (1 <= neg["step"] <= max(step_count, 1)):
                 err(f"{np}.step", f"step must be integer 1..{step_count}")
             validate_selector(neg["at"], f"{np}.at", err)
-            if not is_valid_scalar(neg["differs_from"]):
-                err(f"{np}.differs_from", "differs_from must be a Scalar value")
+            if not is_valid_scalar(neg[val_field], allow_float=allow_float):
+                err(f"{np}.{val_field}", f"{val_field} must be a Scalar value")
         elif nkeys == {"calls_to", "count"}:
             neg_tkey = _validate_target(neg["calls_to"], f"{np}.calls_to", err, mctx)
             if not is_strict_int(neg["count"]) or neg["count"] != 0:
@@ -996,7 +1057,12 @@ def _validate_sequence_fixture(
             elif neg_tkey and neg_tkey in seen_targets:
                 err(np, f"Contradictory fixture: target {neg_tkey!r} has scripted mock replies (>=1) and must_not_happen calls_to count=0.")
         else:
-            err(np, "Invalid structured negative shape (expected absent_key, differs_from, or calls_to/count=0)")
+            expected_shapes = (
+                "forbidden_key, absent_key, forbidden_value, differs_from, or calls_to/count=0"
+                if schema_version == "0.2"
+                else "absent_key, differs_from, or calls_to/count=0"
+            )
+            err(np, f"Invalid structured negative shape (expected {expected_shapes})")
 
 
 def _validate_fixtures(
@@ -1004,7 +1070,10 @@ def _validate_fixtures(
     mctx: dict[str, Any],
     slot_meta: dict[str, dict[str, Any]],
     err: Any,
+    *,
+    schema_version: str = "0.1",
 ) -> None:
+    allow_float = schema_version == "0.2"
     if not isinstance(fixtures, list) or not (2 <= len(fixtures) <= 20):
         err("$.acceptance_fixtures", "acceptance_fixtures must be 2..20 items")
         return
@@ -1071,10 +1140,10 @@ def _validate_fixtures(
                         err(f"{mp}.replies", "mock replies must be array of 1..12 Data values")
                     else:
                         for ri, rep_val in enumerate(replies):
-                            seq_nodes += validate_data_value(rep_val, f"{mp}.replies[{ri}]", err)
+                            seq_nodes += validate_data_value(rep_val, f"{mp}.replies[{ri}]", err, allow_float=allow_float)
 
         if is_sequence:
-            _validate_sequence_fixture(fix, p, mctx, seen_targets, seq_nodes, err)
+            _validate_sequence_fixture(fix, p, mctx, seen_targets, seq_nodes, err, schema_version=schema_version)
         else:
             if not is_str_len(fix["operation"], 1, 80):
                 err(f"{p}.operation", "fixture operation must be string 1..80 chars")
@@ -1088,11 +1157,11 @@ def _validate_fixtures(
                 err(f"{p}.must_not_happen", "must_not_happen must be 1..8 strings (3..200 chars)")
 
     if unconditional_count < 2:
-        err("$.acceptance_fixtures", f"v0.1 requires at least 2 unconditional fixtures without applies_when (found {unconditional_count}).")
+        err("$.acceptance_fixtures", f"v{schema_version} requires at least 2 unconditional fixtures without applies_when (found {unconditional_count}).")
 
 
 def validate_schema_structure(spec: Any) -> list[dict[str, str]]:
-    """Strict structural + semantic validator for canonical Ghostspec v0.1."""
+    """Strict structural + semantic validator for canonical Ghostspec v0.1 and v0.2."""
     findings: list[dict[str, str]] = []
 
     def err(path: str, msg: str, code: str = "SCHEMA_ERROR") -> None:
@@ -1117,8 +1186,8 @@ def validate_schema_structure(spec: Any) -> list[dict[str, str]]:
         return findings
 
     sv = spec["schema_version"]
-    if sv != "0.1":
-        err("$.schema_version", f"Unsupported schema_version (expected '0.1'): {sv!r}")
+    if not isinstance(sv, str) or sv not in SUPPORTED_SCHEMA_VERSIONS:
+        err("$.schema_version", f"Unsupported schema_version (expected '0.1' or '0.2'): {sv!r}")
         return findings
 
     if not isinstance(spec["id"], str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}[a-z0-9]", spec["id"]):
@@ -1150,11 +1219,11 @@ def validate_schema_structure(spec: Any) -> list[dict[str, str]]:
         return findings
 
     slot_meta = _validate_adaptation_slots(spec["adaptation_slots"], err)
-    _validate_workflow(spec["workflow"], slot_meta, err)
+    _validate_workflow(spec["workflow"], slot_meta, err, schema_version=sv)
     _validate_gotchas(spec["gotchas"], mctx, err)
     if not isinstance(spec["security_invariants"], list) or not (1 <= len(spec["security_invariants"]) <= 12) or not all(is_str_len(x, 5, 240) for x in spec["security_invariants"]):
         err("$.security_invariants", "security_invariants must be 1..12 strings (5..240 chars)")
-    _validate_fixtures(spec["acceptance_fixtures"], mctx, slot_meta, err)
+    _validate_fixtures(spec["acceptance_fixtures"], mctx, slot_meta, err, schema_version=sv)
     return findings
 
 
@@ -1804,9 +1873,10 @@ def validate_bytes_full(
     exceeded: bool = False,
     online: bool = False,
     file_label: str = "<memory>",
+    reported_bytes: int | None = None,
 ) -> dict[str, Any]:
     sha256 = hashlib.sha256(raw).hexdigest() if not exceeded else "UNHASHED_OVERSIZED"
-    text, findings = check_raw_bytes(raw, exceeded)
+    text, findings = check_raw_bytes(raw, exceeded, reported_bytes=reported_bytes)
 
     parsed_ok = False
     spec: Any = None
@@ -1829,7 +1899,23 @@ def validate_bytes_full(
             findings.append({"severity": "BLOCK", "code": code, "path": "$", "message": safe_msg})
 
     pkg_reports: list[dict[str, Any]] = []
+    minified_bytes: int | None = None
     if parsed_ok:
+        try:
+            minified_bytes = len(
+                json.dumps(spec, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            )
+        except (TypeError, ValueError, UnicodeEncodeError):
+            minified_bytes = None
+        if minified_bytes is not None and minified_bytes > MAX_MINIFIED_SPEC_BYTES:
+            findings.append(
+                _finding(
+                    "SIZE_EXCEEDED",
+                    "$",
+                    f"Spec minified size is {minified_bytes} bytes, exceeding the {MAX_MINIFIED_SPEC_BYTES}-byte "
+                    f"minified limit by {minified_bytes - MAX_MINIFIED_SPEC_BYTES} bytes.",
+                )
+            )
         findings.extend(validate_schema_structure(spec))
         if isinstance(spec, dict) and not any(f["code"] in {"SCHEMA_ERROR", "DUPLICATE_ID"} for f in findings):
             findings.extend(check_decoded_hygiene_and_smuggling(spec))
@@ -1852,9 +1938,10 @@ def validate_bytes_full(
         })
     online_incomplete = bool(online and any(pr.get("policy_result") == "INCOMPLETE" for pr in pkg_reports))
     status = "PASS" if not blocked else "FAIL"
+    byte_count = reported_bytes if (exceeded and reported_bytes is not None) else len(raw)
     return {
-        "file": file_label, "sha256": sha256, "bytes": len(raw), "status": status,
-        "block_count": len(blocked), "warn_count": len(warns),
+        "file": file_label, "sha256": sha256, "bytes": byte_count, "minified_bytes": minified_bytes,
+        "status": status, "block_count": len(blocked), "warn_count": len(warns),
         "online_incomplete": online_incomplete,
         "findings": findings, "package_reports": pkg_reports,
         "_spec": spec if status == "PASS" else None,
@@ -1864,12 +1951,14 @@ def validate_bytes_full(
 
 def validate_file_full(path_str: str, online: bool = False) -> dict[str, Any]:
     try:
-        raw, exceeded = read_bounded(path_str)
+        raw, exceeded, actual_size = _read_bounded_with_size(path_str)
     except OSError as exc:
         return {
-            "file": path_str, "sha256": "UNREADABLE", "bytes": 0, "status": "FAIL",
+            "file": path_str, "sha256": "UNREADABLE", "bytes": 0, "minified_bytes": None, "status": "FAIL",
             "block_count": 1, "warn_count": 0, "online_incomplete": False,
             "findings": [{"severity": "BLOCK", "code": "IO_ERROR", "path": "$", "message": str(exc)}],
             "package_reports": [], "_spec": None, "_raw_bytes": None,
         }
-    return validate_bytes_full(raw, exceeded=exceeded, online=online, file_label=path_str)
+    return validate_bytes_full(
+        raw, exceeded=exceeded, online=online, file_label=path_str, reported_bytes=actual_size
+    )

@@ -67,8 +67,8 @@ class TestGhostspecV01(unittest.TestCase):
                 self.assertEqual(dig, hashlib.sha256((out_dir / fname).read_bytes()).hexdigest())
 
     def test_version_dispatch_and_capability_constraints(self) -> None:
-        # Unknown and legacy v0.2 versions rejected
-        for bad_ver in ("0.2", "0.4"):
+        # Unsupported schema versions rejected
+        for bad_ver in ("0.3", "0.4"):
             s_bad_v = load_v01()
             s_bad_v["schema_version"] = bad_ver
             self.assertEqual(self._val(s_bad_v)["status"], "FAIL")

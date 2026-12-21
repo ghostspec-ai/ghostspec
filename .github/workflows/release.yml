@@ -63,6 +63,7 @@ jobs:
                   "licenses/LICENSE",
                   "ghostspec/py.typed",
                   "share/ghostspec/schemas/ghostspec-v0.1.schema.json",
+                  "share/ghostspec/schemas/ghostspec-v0.2.schema.json",
                   "share/ghostspec/schemas/SPEC.md",
                   "share/ghostspec/skills/ghostspec-adopt/SKILL.md",
                   "share/ghostspec/skills/ghostspec-discover/SKILL.md",

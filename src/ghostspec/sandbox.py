@@ -12,7 +12,6 @@ import json
 import math
 import os
 import platform
-import pwd
 import re
 import select
 import selectors
@@ -47,6 +46,8 @@ def protected_home_roots(*, require_account_home: bool = True) -> list[Path]:
     """Derive BOTH effective-UID passwd home AND configured Path.home() so HOME overrides cannot bypass protection."""
     roots: list[Path] = []
     try:
+        import pwd
+
         pw_dir = Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
         roots.append(pw_dir)
     except Exception as exc:
@@ -1384,6 +1385,13 @@ def _resolve_sandbox_backend(allow_localhost: bool, allow_isolated_loopback: boo
             )
             return None
         return "linux_bwrap", bwrap_bin
+    if os.name == "nt" or sys_name == "Windows":
+        print(
+            "Error: OS sandboxing is not supported natively on Windows. "
+            "Run ghostspec run-sandboxed inside WSL 2 with bubblewrap (bwrap) installed.",
+            file=sys.stderr,
+        )
+        return None
     print(f"Error: `run-sandboxed` supports macOS (Seatbelt) and Linux (bubblewrap) only; unsupported OS {sys_name!r}.", file=sys.stderr)
     return None
 

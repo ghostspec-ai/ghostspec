@@ -1,0 +1,1331 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ghostspec.ai/schemas/ghostspec-v0.2.schema.json",
+  "title": "Ghostspec v0.2 Canonical Specification",
+  "description": "Strict, portable, fail-closed behavioral specification with bounded multi-step stateful fixtures, loopback service declarations, scoped mocks, conditional interfaces, and expanded package ecosystems.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "id",
+    "title",
+    "summary",
+    "license",
+    "support_policy",
+    "intent",
+    "manifest",
+    "workflow",
+    "gotchas",
+    "security_invariants",
+    "adaptation_slots",
+    "acceptance_fixtures"
+  ],
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,31}$"
+    },
+    "dataKey": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_]{0,31}$"
+    },
+    "scalar": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "number",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 240
+        }
+      ]
+    },
+    "dataValue": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/scalar"
+        },
+        {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 128,
+          "items": {
+            "$ref": "#/$defs/dataValue"
+          }
+        },
+        {
+          "type": "object",
+          "minProperties": 0,
+          "maxProperties": 64,
+          "propertyNames": {
+            "$ref": "#/$defs/dataKey"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/dataValue"
+          }
+        }
+      ]
+    },
+    "selector": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 8,
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/dataKey"
+          },
+          {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 127
+          }
+        ]
+      }
+    },
+    "target": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "domain"
+          ],
+          "properties": {
+            "domain": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "service"
+          ],
+          "properties": {
+            "service": {
+              "$ref": "#/$defs/identifier"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "cli"
+          ],
+          "properties": {
+            "cli": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+            }
+          }
+        }
+      ]
+    },
+    "mock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "replies"
+      ],
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/target"
+        },
+        "replies": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+            "$ref": "#/$defs/dataValue"
+          }
+        }
+      }
+    },
+    "condition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "slot",
+        "equals"
+      ],
+      "properties": {
+        "slot": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{1,40}$"
+        },
+        "equals": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      }
+    },
+    "standardInterface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "views_or_commands"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "cli",
+            "web",
+            "api",
+            "desktop",
+            "worker"
+          ]
+        },
+        "views_or_commands": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 15,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "purpose",
+              "inputs",
+              "outputs"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80
+              },
+              "purpose": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 240
+              },
+              "inputs": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 240
+              },
+              "outputs": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 240
+              },
+              "states": {
+                "type": "array",
+                "maxItems": 10,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 120
+                }
+              }
+            }
+          }
+        },
+        "visual_notes": {
+          "type": "string",
+          "maxLength": 600
+        }
+      }
+    },
+    "evidence": {
+      "type": "string",
+      "description": "original_run: expected output captured by executing this fixture (or an equivalent call) against the original implementation; contract_derived: expected output derived from the original code, docs, or contract without capturing a run; unspecified: provenance unknown or not recorded.",
+      "enum": [
+        "original_run",
+        "contract_derived",
+        "unspecified"
+      ]
+    },
+    "sequenceStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "input",
+        "expect"
+      ],
+      "properties": {
+        "op": {
+          "$ref": "#/$defs/identifier"
+        },
+        "input": {
+          "$ref": "#/$defs/dataValue"
+        },
+        "inject": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "key",
+              "from"
+            ],
+            "properties": {
+              "key": {
+                "$ref": "#/$defs/dataKey"
+              },
+              "from": {
+                "$ref": "#/$defs/identifier"
+              }
+            }
+          }
+        },
+        "bind": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "as",
+              "at"
+            ],
+            "properties": {
+              "as": {
+                "$ref": "#/$defs/identifier"
+              },
+              "at": {
+                "$ref": "#/$defs/selector"
+              }
+            }
+          }
+        },
+        "expect": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "at",
+              "equals"
+            ],
+            "properties": {
+              "at": {
+                "$ref": "#/$defs/selector"
+              },
+              "equals": {
+                "$ref": "#/$defs/dataValue"
+              }
+            }
+          }
+        }
+      }
+    },
+    "sequenceNegative": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "step",
+            "parent",
+            "forbidden_key"
+          ],
+          "properties": {
+            "step": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 12
+            },
+            "parent": {
+              "$ref": "#/$defs/selector"
+            },
+            "forbidden_key": {
+              "$ref": "#/$defs/dataKey"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "step",
+            "parent",
+            "absent_key"
+          ],
+          "properties": {
+            "step": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 12
+            },
+            "parent": {
+              "$ref": "#/$defs/selector"
+            },
+            "absent_key": {
+              "$ref": "#/$defs/dataKey"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "step",
+            "at",
+            "forbidden_value"
+          ],
+          "properties": {
+            "step": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 12
+            },
+            "at": {
+              "$ref": "#/$defs/selector"
+            },
+            "forbidden_value": {
+              "$ref": "#/$defs/scalar"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "step",
+            "at",
+            "differs_from"
+          ],
+          "properties": {
+            "step": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 12
+            },
+            "at": {
+              "$ref": "#/$defs/selector"
+            },
+            "differs_from": {
+              "$ref": "#/$defs/scalar"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "calls_to",
+            "count"
+          ],
+          "properties": {
+            "calls_to": {
+              "$ref": "#/$defs/target"
+            },
+            "count": {
+              "const": 0
+            }
+          }
+        }
+      ]
+    },
+    "singleCallFixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "scenario",
+        "evidence",
+        "operation",
+        "comparison",
+        "given_input",
+        "expected_output",
+        "must_not_happen"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^F-[0-9]{1,3}$"
+        },
+        "scenario": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 240
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidence"
+        },
+        "operation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "comparison": {
+          "type": "string",
+          "enum": [
+            "exact_bytes",
+            "exact_json",
+            "subset_json",
+            "unordered_json"
+          ]
+        },
+        "input_encoding": {
+          "type": "string",
+          "enum": [
+            "utf-8",
+            "utf-8-bom"
+          ]
+        },
+        "given_input": {},
+        "mocks": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/mock"
+          }
+        },
+        "applies_when": {
+          "$ref": "#/$defs/condition"
+        },
+        "expected_output": {},
+        "must_not_happen": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 200
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "comparison": {
+            "const": "exact_bytes"
+          }
+        },
+        "required": [
+          "comparison"
+        ]
+      },
+      "then": {
+        "properties": {
+          "expected_output": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "sequenceFixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "scenario",
+        "evidence",
+        "reset",
+        "steps",
+        "must_not_happen"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^F-[0-9]{1,3}$"
+        },
+        "scenario": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 240
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidence"
+        },
+        "reset": {
+          "const": "fresh"
+        },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+            "$ref": "#/$defs/sequenceStep"
+          }
+        },
+        "must_not_happen": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/sequenceNegative"
+          }
+        },
+        "applies_when": {
+          "$ref": "#/$defs/condition"
+        },
+        "mocks": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/mock"
+          }
+        }
+      }
+    }
+  },
+  "properties": {
+    "schema_version": {
+      "const": "0.2"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 100
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 10,
+      "maxLength": 280
+    },
+    "license": {
+      "type": "string",
+      "enum": [
+        "CC0-1.0",
+        "MIT",
+        "Apache-2.0"
+      ]
+    },
+    "support_policy": {
+      "type": "string",
+      "enum": [
+        "none",
+        "community",
+        "paid"
+      ]
+    },
+    "intent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "problem",
+        "target_user",
+        "outcomes",
+        "non_goals"
+      ],
+      "properties": {
+        "problem": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 600
+        },
+        "target_user": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "outcomes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "minLength": 5,
+            "maxLength": 200
+          }
+        },
+        "non_goals": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 200
+          }
+        }
+      }
+    },
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "external_domains",
+        "reference_packages",
+        "app_runtime_requirements",
+        "env_vars"
+      ],
+      "properties": {
+        "external_domains": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "domain",
+              "purpose",
+              "required",
+              "auth_type"
+            ],
+            "properties": {
+              "domain": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"
+              },
+              "purpose": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 200
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "auth_type": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "api_key",
+                  "oauth",
+                  "bearer",
+                  "basic"
+                ]
+              }
+            }
+          }
+        },
+        "local_services": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "description": "Loopback-only HTTP services (permitted and required only when app_runtime_requirements.network == 'loopback_only').",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "protocol",
+              "purpose"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/identifier"
+              },
+              "protocol": {
+                "const": "http"
+              },
+              "purpose": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 120
+              }
+            }
+          }
+        },
+        "reference_packages": {
+          "type": "array",
+          "maxItems": 30,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "ecosystem",
+              "name",
+              "capability_role",
+              "required"
+            ],
+            "properties": {
+              "ecosystem": {
+                "type": "string",
+                "enum": [
+                  "npm",
+                  "pypi",
+                  "cargo",
+                  "go",
+                  "system_cli",
+                  "spm",
+                  "homebrew",
+                  "rubygems",
+                  "maven",
+                  "nuget",
+                  "composer"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "pattern": "^[@a-zA-Z0-9._:/-]+$"
+              },
+              "capability_role": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 200
+              },
+              "required": {
+                "type": "boolean"
+              },
+              "note": {
+                "type": "string",
+                "maxLength": 200
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "npm"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "name": {
+                      "pattern": "^(?:@[a-zA-Z0-9][a-zA-Z0-9._-]*/)?[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "pypi"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "name": {
+                      "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "cargo"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "name": {
+                      "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "go"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "name": {
+                      "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+$"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "system_cli"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "name": {
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "rubygems"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "name": {
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*(?:\\.[A-Za-z0-9][A-Za-z0-9_-]*)*$"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "maven"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "name": {
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*(?:\\.[A-Za-z0-9][A-Za-z0-9_-]*)*:[A-Za-z0-9][A-Za-z0-9_-]*(?:\\.[A-Za-z0-9][A-Za-z0-9_-]*)*$"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "nuget"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "name": {
+                      "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*$"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "composer"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "name": {
+                      "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*/[a-z0-9]+(?:[._-][a-z0-9]+)*$"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "homebrew"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "name": {
+                      "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*(?:@[0-9]+(?:\\.[0-9]+)*)?$"
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "ecosystem": {
+                      "const": "spm"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "name": {
+                      "pattern": "^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}/[a-z0-9][a-z0-9._-]{0,99}$",
+                      "not": {
+                        "pattern": "\\.git$"
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "app_runtime_requirements": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "What the BUILT application needs at runtime (distinct from recipient build-time sandbox isolation).",
+          "required": [
+            "filesystem",
+            "network",
+            "subprocess",
+            "local_server"
+          ],
+          "properties": {
+            "filesystem": {
+              "type": "string",
+              "enum": [
+                "none",
+                "user_cli_paths",
+                "app_data_dir"
+              ]
+            },
+            "network": {
+              "type": "string",
+              "enum": [
+                "none",
+                "loopback_only",
+                "manifest_domains_only",
+                "caller_supplied_https"
+              ]
+            },
+            "subprocess": {
+              "type": "boolean"
+            },
+            "local_server": {
+              "type": "boolean"
+            }
+          }
+        },
+        "env_vars": {
+          "type": "array",
+          "maxItems": 25,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "purpose",
+              "secret",
+              "required"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Z][A-Z0-9_]{1,63}$"
+              },
+              "purpose": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 200
+              },
+              "secret": {
+                "type": "boolean"
+              },
+              "required": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    },
+    "workflow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "user_stories",
+        "data_model",
+        "ui_or_interface"
+      ],
+      "properties": {
+        "user_stories": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "actor",
+              "action",
+              "outcome"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^US-[0-9]{1,3}$"
+              },
+              "actor": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 80
+              },
+              "action": {
+                "type": "string",
+                "minLength": 5,
+                "maxLength": 240
+              },
+              "outcome": {
+                "type": "string",
+                "minLength": 5,
+                "maxLength": 240
+              }
+            }
+          }
+        },
+        "data_model": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 15,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "entity",
+              "fields"
+            ],
+            "properties": {
+              "entity": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 60
+              },
+              "fields": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 25,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "name",
+                    "type"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 60
+                    },
+                    "type": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 60
+                    },
+                    "invariants": {
+                      "type": "string",
+                      "maxLength": 200
+                    },
+                    "values": {
+                      "type": "array",
+                      "minItems": 1,
+                      "maxItems": 25,
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 60
+                      }
+                    }
+                  }
+                }
+              },
+              "relationships": {
+                "type": "array",
+                "maxItems": 10,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 160
+                }
+              }
+            }
+          }
+        },
+        "ui_or_interface": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/standardInterface"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "slot",
+                "variants"
+              ],
+              "properties": {
+                "slot": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_]{1,40}$"
+                },
+                "variants": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 6,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "option",
+                      "interface"
+                    ],
+                    "properties": {
+                      "option": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 80
+                      },
+                      "interface": {
+                        "$ref": "#/$defs/standardInterface"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "gotchas": {
+      "type": "array",
+      "maxItems": 25,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "surface",
+          "symptom",
+          "root_cause",
+          "rule",
+          "manifest_refs"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^G-[0-9]{1,3}$"
+          },
+          "surface": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 120
+          },
+          "symptom": {
+            "type": "string",
+            "minLength": 5,
+            "maxLength": 300
+          },
+          "root_cause": {
+            "type": "string",
+            "minLength": 5,
+            "maxLength": 300
+          },
+          "rule": {
+            "type": "string",
+            "minLength": 5,
+            "maxLength": 400
+          },
+          "manifest_refs": {
+            "type": "array",
+            "description": "References to declared manifest entries: '<ecosystem>:<name>', declared external domain, 'env:<VAR_NAME>', or 'service:<id>'.",
+            "maxItems": 10,
+            "items": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 140
+            }
+          }
+        }
+      }
+    },
+    "security_invariants": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 12,
+      "items": {
+        "type": "string",
+        "minLength": 5,
+        "maxLength": 240
+      }
+    },
+    "adaptation_slots": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "question",
+          "options",
+          "default",
+          "allow_custom",
+          "affects"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{1,40}$"
+          },
+          "question": {
+            "type": "string",
+            "minLength": 5,
+            "maxLength": 200
+          },
+          "options": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 6,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            }
+          },
+          "default": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          },
+          "allow_custom": {
+            "type": "boolean"
+          },
+          "affects": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 200
+          }
+        }
+      }
+    },
+    "acceptance_fixtures": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 20,
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/singleCallFixture"
+          },
+          {
+            "$ref": "#/$defs/sequenceFixture"
+          }
+        ]
+      }
+    }
+  }
+}

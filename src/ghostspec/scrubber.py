@@ -14,12 +14,14 @@ import selectors
 import stat
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
+from ._fs import is_windows_reparse_or_symlink
 from .validator import (
     ANY_URL_RE,
     BARE_DOMAIN_RE,
@@ -932,6 +934,422 @@ def _extract_claude_rules(
     return git_inc
 
 
+def _is_within_dir(candidate: Path, base: Path) -> bool:
+    try:
+        candidate.relative_to(base)
+        return True
+    except ValueError:
+        return False
+
+
+def _find_trusted_windows_git(repo_root: Path) -> Path | None:
+    """Resolve `git.exe` strictly from absolute, non-reparse PATH directories outside CWD and `repo_root`.
+
+    Prevents executing a repo-planted `git.exe`, `git.bat`, `git.cmd`, or `git.com` from CWD/repo_root.
+    """
+    raw_path = os.environ.get("PATH", "")
+    try:
+        cwd_resolved = Path.cwd().resolve()
+    except OSError:
+        cwd_resolved = None
+    repo_resolved = repo_root.resolve()
+    for entry in raw_path.split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned or not os.path.isabs(cleaned):
+            continue
+        pdir = Path(cleaned)
+        try:
+            st_d = os.lstat(pdir)
+            if is_windows_reparse_or_symlink(st_d) or not stat.S_ISDIR(st_d.st_mode):
+                continue
+            resolved_dir = pdir.resolve()
+        except OSError:
+            continue
+        if _is_within_dir(resolved_dir, repo_resolved):
+            continue
+        if cwd_resolved is not None and _is_within_dir(resolved_dir, cwd_resolved):
+            continue
+        cand = resolved_dir / "git.exe"
+        try:
+            st_f = os.lstat(cand)
+        except OSError:
+            continue
+        if not is_windows_reparse_or_symlink(st_f) and stat.S_ISREG(st_f.st_mode):
+            return cand
+    return None
+
+
+def _run_git_bounded_windows(
+    argv: list[str],
+    *,
+    max_bytes: int,
+    timeout_s: float,
+    cwd: Path,
+) -> tuple[bytes, bool]:
+    """Windows bounded git runner using verified git.exe, trimmed PATH, cwd, and non-blocking pipe teardown."""
+    git_exe = _find_trusted_windows_git(cwd)
+    if git_exe is None:
+        return b"", True
+    win_env: dict[str, str] = {
+        "PATH": str(git_exe.parent),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_TERMINAL_PROMPT": "0",
+        "LC_ALL": "C.UTF-8",
+    }
+    for key in ("SystemRoot", "COMSPEC", "TEMP", "TMP"):
+        val = os.environ.get(key)
+        if val:
+            win_env[key] = val
+    launch_argv = [str(git_exe), *argv[1:]]
+    try:
+        proc = subprocess.Popen(
+            launch_argv,
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=win_env,
+        )
+    except Exception:
+        return b"", True
+    assert proc.stdout is not None
+    pipe_fd = proc.stdout.fileno()
+    chunks: list[bytes] = []
+    overflow = False
+
+    def _reader() -> None:
+        nonlocal overflow
+        total = 0
+        try:
+            while total <= max_bytes:
+                chunk = os.read(pipe_fd, min(16_384, (max_bytes + 1) - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > max_bytes:
+                overflow = True
+                with contextlib.suppress(OSError):
+                    proc.kill()
+        except Exception:
+            overflow = True
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    incomplete = False
+    try:
+        proc.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        incomplete = True
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2)
+    t.join(timeout=2.0)
+    if not t.is_alive():
+        with contextlib.suppress(OSError):
+            proc.stdout.close()
+    else:
+        incomplete = True
+    if overflow or proc.returncode != 0:
+        incomplete = True
+    return b"".join(chunks)[:max_bytes], incomplete
+
+
+def _read_regular_windows(file_path: Path, max_bytes: int, read_budget: list[int] | None = None) -> tuple[str, int]:
+    """Windows bounded regular-file read rejecting symlinks, junctions/reparse points, and hard links."""
+    st_l = os.lstat(file_path)
+    if is_windows_reparse_or_symlink(st_l) or not stat.S_ISREG(st_l.st_mode):
+        raise OSError("Refusing symlink, junction, or non-regular file during extraction.")
+    if st_l.st_nlink != 1:
+        raise OSError(f"Refusing multiply-linked (hard-linked) file during extraction (nlink={st_l.st_nlink}).")
+    fd = os.open(str(file_path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise OSError("Refusing non-regular or hard-linked file during extraction.")
+        chunks: list[bytes] = []
+        total = 0
+        while total < max_bytes:
+            if read_budget is not None:
+                rem_budget = MAX_EXTRACT_READ_BYTES - read_budget[0]
+                if rem_budget <= 0:
+                    raise OverflowError("Extraction aggregate read byte budget exceeded.")
+                step = min(16_384, max_bytes - total, rem_budget)
+            else:
+                step = min(16_384, max_bytes - total)
+            chunk = os.read(fd, step)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if read_budget is not None:
+                read_budget[0] += len(chunk)
+        return b"".join(chunks).decode("utf-8", errors="ignore"), st.st_size
+    finally:
+        os.close(fd)
+
+
+def _walk_windows(
+    repo_root: Path,
+    rel_dir: Path,
+    depth: int,
+    state: _ExtractState,
+    signals: dict[str, Any] | None,
+    client_terms: list[str] | None,
+) -> None:
+    """Windows path-based directory walk with identical pruning, reparse-point rejection, and counts-only guarantees."""
+    if state.traversal_truncated:
+        return
+    if depth > MAX_EXTRACT_DEPTH:
+        state.traversal_truncated = True
+        return
+    cur_dir = repo_root / rel_dir if rel_dir.parts else repo_root
+    child_dir_names: list[str] = []
+    child_files: list[tuple[str, int]] = []
+    try:
+        with os.scandir(cur_dir) as it:
+            for ent in it:
+                if not state.charge_walk():
+                    break
+                try:
+                    st_e = os.lstat(ent.path)
+                except OSError:
+                    state.skipped_count += 1
+                    continue
+                if is_windows_reparse_or_symlink(st_e):
+                    state.skipped_count += 1
+                elif stat.S_ISDIR(st_e.st_mode):
+                    if ent.name in _IGNORED_DIRS or ent.name.lower() in _IGNORED_DIRS:
+                        state.skipped_count += 1
+                    else:
+                        child_dir_names.append(ent.name)
+                elif stat.S_ISREG(st_e.st_mode) and st_e.st_nlink == 1:
+                    child_files.append((ent.name, st_e.st_size))
+                else:
+                    state.skipped_count += 1
+    except OSError:
+        state.traversal_truncated = True
+        return
+    if state.traversal_truncated:
+        return
+
+    def _read_win(fpath: Path, cap_bytes: int) -> tuple[str | None, bool]:
+        try:
+            txt, _ = _read_regular_windows(fpath, cap_bytes, state.read_budget)
+            return txt, False
+        except OverflowError:
+            state.traversal_truncated = True
+            return None, True
+        except OSError as exc:
+            if exc.errno in {errno.EMFILE, errno.ENFILE}:
+                state.traversal_truncated = True
+                return None, True
+        except Exception:
+            pass
+        return None, False
+
+    for fname, fsize in sorted(child_files):
+        if signals is None:
+            if time.monotonic() > state.deadline:
+                state.traversal_truncated = True
+                return
+        elif not state.check_excerpt_budget():
+            return
+        rel = rel_dir / fname
+        suffix = Path(fname).suffix
+        if _is_ignored_file(fname, suffix):
+            state.skipped_count += 1
+            continue
+        rel_s = rel.as_posix()
+        fpath = cur_dir / fname
+        in_fixture_dir = any(part.lower() in _FIXTURE_DIR_NAMES for part in rel.parts[:-1])
+        red_rel = "" if signals is None else redact_spans(rel_s, client_terms)
+        if _is_test_file(rel_s, suffix):
+            state.test_files_total += 1
+            if signals is not None and len(signals["test_files"]) < 50:
+                signals["test_files"].append(red_rel)
+        if fname in _MANIFEST_FILES and not in_fixture_dir:
+            state.manifest_count += 1
+            if signals is not None:
+                m_txt, hit_limit = _read_win(fpath, 65_536)
+                if hit_limit:
+                    return
+                if m_txt is not None:
+                    with contextlib.suppress(Exception):
+                        deps = parse_manifest_dep_names(Path(fname), content=m_txt)
+                        if deps:
+                            signals["dependency_names"][red_rel] = [redact_spans(d, client_terms) for d in deps]
+        if fname in _DOC_NAMES and len(rel.parts) <= 3 and not in_fixture_dir:
+            state.doc_count += 1
+            cap = 12_000 if fname in _HIGH_SIGNAL_DOCS else 4_000
+            if signals is None:
+                if fsize > cap:
+                    state.truncated_doc_count += 1
+            else:
+                raw_doc, hit_limit = _read_win(fpath, 131_072)
+                if hit_limit:
+                    return
+                if raw_doc is not None:
+                    _record_agent_doc(signals, state, red_rel, raw_doc, cap, client_terms)
+        if signals is not None and suffix in _CODE_EXTS and not in_fixture_dir:
+            if fsize < 150_000:
+                code_txt, hit_limit = _read_win(fpath, 150_000)
+                if hit_limit:
+                    return
+                if code_txt is not None:
+                    for lineno, line in enumerate(code_txt.splitlines(), 1):
+                        m = _ANN_RE.search(line)
+                        if m and len(m.group(2).strip()) >= 5:
+                            state.code_annotations_total += 1
+                            if len(signals["code_annotations"]) < 50:
+                                signals["code_annotations"].append({
+                                    "file": red_rel,
+                                    "line": lineno,
+                                    "tag": m.group(1).upper(),
+                                    "text": redact_spans(m.group(2).strip(), client_terms)[:180],
+                                })
+
+    for d_name in sorted(child_dir_names):
+        if state.traversal_truncated:
+            return
+        sub = cur_dir / d_name
+        try:
+            st_sub = os.lstat(sub)
+        except OSError:
+            state.skipped_count += 1
+            continue
+        if is_windows_reparse_or_symlink(st_sub) or not stat.S_ISDIR(st_sub.st_mode):
+            state.skipped_count += 1
+            continue
+        _walk_windows(repo_root, rel_dir / d_name, depth + 1, state, signals, client_terms)
+
+
+def _extract_claude_rules_windows(
+    repo_root: Path,
+    git_status: str,
+    state: _ExtractState,
+    signals: dict[str, Any] | None,
+    client_terms: list[str] | None,
+) -> bool:
+    git_inc = False
+    tracked_rules: set[str] | None = None
+    if signals is not None:
+        if git_status == "indeterminate":
+            tracked_rules = set()
+        elif git_status == "git":
+            tracked_rules = set()
+            raw_ls, ls_inc = _run_git_bounded_windows(
+                ["git", "ls-files", "-z", "--", ".claude/rules"],
+                max_bytes=65_536,
+                timeout_s=5.0,
+                cwd=repo_root,
+            )
+            if ls_inc:
+                git_inc = True
+            else:
+                tracked_rules = {part.decode("utf-8", errors="surrogateescape") for part in raw_ls.split(b"\x00") if part}
+
+    claude_dir = repo_root / ".claude"
+    rules_dir = claude_dir / "rules"
+    for p in (claude_dir, rules_dir):
+        try:
+            st_p = os.lstat(p)
+        except OSError:
+            return git_inc
+        if is_windows_reparse_or_symlink(st_p) or not stat.S_ISDIR(st_p.st_mode):
+            return git_inc
+
+    rule_names: list[str] = []
+    try:
+        with os.scandir(rules_dir) as it:
+            for ent in it:
+                if not state.charge_walk():
+                    break
+                rule_names.append(ent.name)
+    except OSError:
+        state.traversal_truncated = True
+        return git_inc
+
+    for rname in sorted(rule_names):
+        if signals is None:
+            if time.monotonic() > state.deadline:
+                state.traversal_truncated = True
+                break
+        elif not state.check_excerpt_budget():
+            break
+        if Path(rname).suffix.lower() != ".md":
+            continue
+        rpath = rules_dir / rname
+        if signals is None:
+            try:
+                st_r = os.lstat(rpath)
+            except OSError:
+                continue
+            if is_windows_reparse_or_symlink(st_r) or not stat.S_ISREG(st_r.st_mode) or st_r.st_nlink != 1:
+                continue
+            state.doc_count += 1
+            if st_r.st_size > 12_000:
+                state.truncated_doc_count += 1
+            continue
+        rel_s = f".claude/rules/{rname}"
+        if tracked_rules is not None and rel_s not in tracked_rules:
+            continue
+        try:
+            raw_doc, _ = _read_regular_windows(rpath, 131_072, state.read_budget)
+        except OverflowError:
+            state.traversal_truncated = True
+            break
+        except OSError:
+            continue
+        state.doc_count += 1
+        _record_agent_doc(signals, state, redact_spans(rel_s, client_terms), raw_doc, 12_000, client_terms)
+    return git_inc
+
+
+def _extract_signals_windows(
+    repo_root: Path,
+    bounded_commits: int,
+    state: _ExtractState,
+    signals: dict[str, Any] | None,
+    client_terms: list[str] | None,
+) -> bool:
+    st_root = os.lstat(repo_root)
+    if is_windows_reparse_or_symlink(st_root) or not stat.S_ISDIR(st_root.st_mode):
+        raise OSError(f"Repository path must be a real directory (not a symlink or junction): {repo_root}")
+    git_collection_incomplete = False
+    git_status = "none"
+    if signals is not None:
+        try:
+            os.lstat(repo_root / ".git")
+            git_status = "git"
+        except FileNotFoundError:
+            git_status = "none"
+        except OSError:
+            git_status = "indeterminate"
+            git_collection_incomplete = True
+
+        if git_status == "git":
+            raw_git, git_inc = _run_git_bounded_windows(
+                ["git", "-c", "core.pager=cat", "log", f"-n{bounded_commits}", "--no-notes", "--no-show-signature", "--pretty=format:%h|%s"],
+                max_bytes=131_072,
+                timeout_s=10.0,
+                cwd=repo_root,
+            )
+            if raw_git:
+                for line in raw_git.decode("utf-8", errors="ignore").splitlines():
+                    if "|" in line:
+                        sha, subj = line.split("|", 1)
+                        if _GIT_GOTCHA_KW_RE.search(subj):
+                            signals["git_gotcha_commits"].append({"sha": sha, "subject": redact_spans(subj, client_terms)[:180]})
+            if git_inc:
+                git_collection_incomplete = True
+
+    _walk_windows(repo_root, Path(), 0, state, signals, client_terms)
+    if not state.traversal_truncated and _extract_claude_rules_windows(repo_root, git_status, state, signals, client_terms):
+        git_collection_incomplete = True
+    return git_collection_incomplete
+
+
 def extract_signals(
     repo_dir: Path,
     max_commits: int = 60,
@@ -965,28 +1383,31 @@ def extract_signals(
         }
     git_collection_incomplete = False
 
-    # Pin ONE root_fd across git log, directory walk, AND git ls-files/.claude/rules
-    root_fd = os.open(str(repo_root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        git_status = "none"
-        if signals is not None:
-            try:
-                os.lstat(".git", dir_fd=root_fd)
-                git_status = "git"
-            except FileNotFoundError:
-                git_status = "none"
-            except OSError:
-                git_status = "indeterminate"
-                git_collection_incomplete = True
+    if os.name == "nt":
+        git_collection_incomplete = _extract_signals_windows(repo_root, bounded_commits, state, signals, client_terms)
+    else:
+        # Pin ONE root_fd across git log, directory walk, AND git ls-files/.claude/rules
+        root_fd = os.open(str(repo_root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            git_status = "none"
+            if signals is not None:
+                try:
+                    os.lstat(".git", dir_fd=root_fd)
+                    git_status = "git"
+                except FileNotFoundError:
+                    git_status = "none"
+                except OSError:
+                    git_status = "indeterminate"
+                    git_collection_incomplete = True
 
-            if git_status == "git" and _collect_git_gotcha_commits(root_fd, bounded_commits, client_terms, signals):
-                git_collection_incomplete = True
+                if git_status == "git" and _collect_git_gotcha_commits(root_fd, bounded_commits, client_terms, signals):
+                    git_collection_incomplete = True
 
-        _walk_pinned(Path(), root_fd, 0, state, signals, client_terms)
-        if not state.traversal_truncated and _extract_claude_rules(root_fd, git_status, state, signals, client_terms):
-            git_collection_incomplete = True
-    finally:
-        os.close(root_fd)
+            _walk_pinned(Path(), root_fd, 0, state, signals, client_terms)
+            if not state.traversal_truncated and _extract_claude_rules(root_fd, git_status, state, signals, client_terms):
+                git_collection_incomplete = True
+        finally:
+            os.close(root_fd)
 
     if signals is None:
         return {

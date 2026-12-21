@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import html
 import json
 import os
 import re
+import secrets
+import shutil
 import stat
 from pathlib import Path
 from typing import Any
@@ -19,7 +22,10 @@ from ._fs import (
     create_private_stage_dir,
     fsync_dir_fd,
     is_exclusive_user_parent,
+    is_windows_reparse_or_symlink,
     open_pinned_parent_dir,
+    prepare_windows_parent_dir,
+    validate_windows_filename,
     write_all_fd,
 )
 
@@ -60,6 +66,38 @@ def _compact_json(val: Any, limit: int = 220) -> str:
     return s
 
 
+def format_spec_json(obj: Any, *, max_line_width: int = 88, indent: int = 2, minify: bool = False) -> str:
+    """Format a Ghostspec JSON value into a deterministic compact-but-readable layout (LF line endings).
+
+    Collapses short objects/arrays onto one line when their single-line form fits within `max_line_width`,
+    recovering ~15-25% of the 50,000-byte raw spec budget while keeping the spec easy to read before sharing.
+    With `minify=True`, emits minimal RFC 8259 JSON with no extraneous whitespace.
+    """
+    if minify:
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+
+    def _dump(val: Any, level: int) -> str:
+        if not isinstance(val, (dict, list)):
+            return json.dumps(val, ensure_ascii=False, allow_nan=False)
+        if not val:
+            return "{}" if isinstance(val, dict) else "[]"
+        inline = json.dumps(val, ensure_ascii=False, separators=(", ", ": "), allow_nan=False)
+        if level > 0 and (level * indent + len(inline)) <= max_line_width:
+            return inline
+        pad = " " * (level * indent)
+        child_pad = " " * ((level + 1) * indent)
+        if isinstance(val, list):
+            items = [f"{child_pad}{_dump(item, level + 1)}" for item in val]
+            return "[\n" + ",\n".join(items) + f"\n{pad}]"
+        entries = [
+            f"{child_pad}{json.dumps(k, ensure_ascii=False, allow_nan=False)}: {_dump(v, level + 1)}"
+            for k, v in val.items()
+        ]
+        return "{\n" + ",\n".join(entries) + f"\n{pad}}}"
+
+    return _dump(obj, 0) + "\n"
+
+
 def _render_interface_md(ui: dict[str, Any], indent: str = "") -> list[str]:
     out = [f"{indent}- **Kind:** `{ui['kind']}`"]
     for vc in ui["views_or_commands"]:
@@ -76,10 +114,12 @@ def _format_negative_md(neg: Any) -> str:
     if isinstance(neg, str):
         return escape_md(neg)
     if isinstance(neg, dict):
-        if "absent_key" in neg:
-            return f"step {neg['step']}: parent {escape_code_span(_compact_json(neg['parent']))} must not contain key {escape_code_span(neg['absent_key'])}"
-        if "differs_from" in neg:
-            return f"step {neg['step']}: {escape_code_span(_compact_json(neg['at']))} != {escape_code_span(_compact_json(neg['differs_from']))}"
+        if "absent_key" in neg or "forbidden_key" in neg:
+            kname = neg["forbidden_key"] if "forbidden_key" in neg else neg["absent_key"]
+            return f"step {neg['step']}: parent {escape_code_span(_compact_json(neg['parent']))} must not contain key {escape_code_span(kname)}"
+        if "differs_from" in neg or "forbidden_value" in neg:
+            fval = neg["forbidden_value"] if "forbidden_value" in neg else neg["differs_from"]
+            return f"step {neg['step']}: {escape_code_span(_compact_json(neg['at']))} != {escape_code_span(_compact_json(fval))}"
         if "calls_to" in neg:
             return f"calls_to {escape_code_span(_compact_json(neg['calls_to']))} == 0"
     return escape_md(str(neg))
@@ -127,6 +167,18 @@ def render_markdown(spec: dict[str, Any]) -> str:
             lines.extend(_render_interface_md(v["interface"], indent="    "))
     else:
         lines.extend(_render_interface_md(ui))
+
+    dm_with_values = [
+        (dm["entity"], f)
+        for dm in (spec["workflow"].get("data_model") or [])
+        for f in (dm.get("fields") or [])
+        if f.get("values")
+    ]
+    if dm_with_values:
+        lines.append("\n## Data Model Enums")
+        for ent_name, fld in dm_with_values:
+            vals = " | ".join(escape_code_span(v) for v in fld["values"])
+            lines.append(f"- **{escape_code_span(ent_name + '.' + fld['name'])}** (`{escape_md(fld['type'])}`): {vals}")
 
     lines.append("\n## Hard-Won Gotchas")
     if spec["gotchas"]:
@@ -199,17 +251,19 @@ def _format_negative_html(neg: Any) -> str:
     if isinstance(neg, str):
         return e(neg)
     if isinstance(neg, dict):
-        if "absent_key" in neg:
+        if "absent_key" in neg or "forbidden_key" in neg:
+            kname = neg["forbidden_key"] if "forbidden_key" in neg else neg["absent_key"]
             return (
                 f"step {e(str(neg['step']))}: parent "
                 f"<code class=\"gs-inline-code\">{e(_compact_json(neg['parent']))}</code> "
-                f"must not contain key <code class=\"gs-inline-code\">{e(neg['absent_key'])}</code>"
+                f"must not contain key <code class=\"gs-inline-code\">{e(kname)}</code>"
             )
-        if "differs_from" in neg:
+        if "differs_from" in neg or "forbidden_value" in neg:
+            fval = neg["forbidden_value"] if "forbidden_value" in neg else neg["differs_from"]
             return (
                 f"step {e(str(neg['step']))}: "
                 f"<code class=\"gs-inline-code\">{e(_compact_json(neg['at']))}</code> "
-                f"!= <code class=\"gs-inline-code\">{e(_compact_json(neg['differs_from']))}</code>"
+                f"!= <code class=\"gs-inline-code\">{e(_compact_json(fval))}</code>"
             )
         if "calls_to" in neg:
             return (
@@ -345,6 +399,26 @@ def render_static_html(
     else:
         interface_html = _render_interface_html(ui)
 
+    dm_enum_rows = "".join(
+        f'<div><dt><code class="gs-inline-code">{e(dm["entity"])}.{e(fld["name"])}</code> '
+        f'<span class="gs-muted">({e(fld["type"])})</span></dt>'
+        f'<dd>{_html_chips([e(v) for v in fld["values"]], "")}</dd></div>'
+        for dm in (spec["workflow"].get("data_model") or [])
+        for fld in (dm.get("fields") or [])
+        if fld.get("values")
+    )
+    dm_enum_html = (
+        f'\n      <hr class="gs-divider"><h3 class="gs-eyebrow">Data Model Enums</h3>'
+        f'<dl class="gs-definition-list">{dm_enum_rows}</dl>'
+        if dm_enum_rows
+        else ""
+    )
+    size_limit_label = (
+        "50,000 bytes (50 KB) minified / 65,536 bytes raw limit"
+        if spec.get("schema_version") == "0.2"
+        else "50,000 bytes (50 KB) limit"
+    )
+
     gotchas_html = _render_gotchas_html(spec["gotchas"])
     slots_html = _render_slots_html(spec["adaptation_slots"])
     invariants_html = "".join(f"<li>{e(inv)}</li>" for inv in spec["security_invariants"])
@@ -387,7 +461,7 @@ def render_static_html(
         <span>ID: <code class="gs-inline-code">{e(spec['id'])}</code></span>
         <span>License: <code class="gs-inline-code">{e(spec['license'])}</code></span>
         <span>Support: <code class="gs-inline-code">{e(spec['support_policy'])}</code></span>
-        <span class="gs-mono">{e(size_kb)} / 50,000 bytes (50 KB) limit</span>
+        <span class="gs-mono">{e(size_kb)} / {size_limit_label}</span>
       </div>
       <h1 class="gs-heading">{e(spec['title'])}</h1>
       <p class="gs-lead">{e(spec['summary'])}</p>
@@ -457,7 +531,7 @@ def render_static_html(
       </dl>
       <hr class="gs-divider">
       <h3 class="gs-eyebrow">Workflow Interface</h3>
-      {interface_html}
+      {interface_html}{dm_enum_html}
     </section>
 
     <section class="gs-stack" aria-labelledby="gotchas-title">
@@ -589,6 +663,112 @@ def _identify_ghostspec_bundle(parent_fd: int, name: str) -> tuple[bool, tuple[i
         os.close(dfd)
 
 
+def _write_windows_stage_file(stage_dir: Path, name: str, data: bytes) -> None:
+    fd = os.open(
+        str(stage_dir / name),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+        0o644,
+    )
+    try:
+        write_all_fd(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _publish_static_bundle_windows(
+    spec: dict[str, Any],
+    raw_bytes: bytes,
+    out_dir: Path,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Windows-safe static bundle publish (new or empty directory; refuses non-empty --force without atomic swap)."""
+    abs_parent, leaf = prepare_windows_parent_dir(out_dir, create_missing=True)
+    target = abs_parent / leaf
+    json_filename = f"{spec['id']}.ghostspec.json"
+    validate_windows_filename(json_filename, target / json_filename, is_leaf=True)
+
+    existing_empty_dir = False
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if is_windows_reparse_or_symlink(st):
+            raise ValueError(f"Refusing symlink or junction output destination: {out_dir}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"Output path exists and is not a directory: {out_dir}")
+        if os.listdir(target):
+            if not force:
+                raise ValueError(
+                    f"Output directory {out_dir} is non-empty (remove it first; atomic directory exchange is unsupported on Windows)."
+                )
+            raise ValueError(
+                f"Atomic directory replacement is unsupported on Windows; remove {out_dir} manually before publishing."
+            )
+        existing_empty_dir = True
+
+    stage_dir: Path | None = None
+    for _ in range(16):
+        cand = abs_parent / f".ghostspec-stage-{spec['id']}-{secrets.token_hex(8)}"
+        try:
+            os.mkdir(cand, 0o700)
+            stage_dir = cand
+            break
+        except FileExistsError:
+            continue
+    if stage_dir is None:
+        raise OSError("Could not allocate exclusive temporary staging directory.")
+
+    json_sha = hashlib.sha256(raw_bytes).hexdigest()
+    md_bytes = render_markdown(spec).encode("utf-8")
+    md_sha = hashlib.sha256(md_bytes).hexdigest()
+    html_bytes = render_static_html(spec, json_sha, json_filename, spec_bytes=len(raw_bytes)).encode("utf-8")
+    html_sha = hashlib.sha256(html_bytes).hexdigest()
+    sums_bytes = (
+        f"{json_sha}  {json_filename}\n"
+        f"{md_sha}  SPEC.md\n"
+        f"{html_sha}  index.html\n"
+    ).encode("utf-8")
+
+    committed = False
+    try:
+        _write_windows_stage_file(stage_dir, json_filename, raw_bytes)
+        _write_windows_stage_file(stage_dir, "SPEC.md", md_bytes)
+        _write_windows_stage_file(stage_dir, "index.html", html_bytes)
+        _write_windows_stage_file(stage_dir, "SHA256SUMS", sums_bytes)
+        if existing_empty_dir:
+            try:
+                os.rmdir(target)
+            except OSError as exc:
+                raise ValueError(
+                    f"Output directory {out_dir} became non-empty or could not be replaced: {exc}"
+                ) from exc
+        try:
+            os.rename(str(stage_dir), str(target))
+            committed = True
+        except OSError as exc:
+            raise ValueError(
+                f"Output directory {out_dir} already exists or could not be published atomically: {exc}"
+            ) from exc
+    finally:
+        if not committed:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(stage_dir)
+
+    return {
+        "out_dir": str(target.resolve()),
+        "files": [json_filename, "index.html", "SPEC.md", "SHA256SUMS"],
+        "checksums": {
+            json_filename: json_sha,
+            "SPEC.md": md_sha,
+            "index.html": html_sha,
+        },
+        "sha256": json_sha,
+    }
+
+
 def publish_static_bundle(spec: dict[str, Any], raw_bytes: bytes, out_dir: Path, force: bool = False) -> dict[str, Any]:
     """Atomically stage static sharing bundle from validated bytes; hashes all 3 payload files.
 
@@ -598,6 +778,9 @@ def publish_static_bundle(spec: dict[str, Any], raw_bytes: bytes, out_dir: Path,
     the private staged bundle into place (zero empty-bundle crash window), then re-verifies the
     displaced directory inside the private 0700 parent before unlinking only verified files.
     """
+    if os.name == "nt":
+        return _publish_static_bundle_windows(spec, raw_bytes, out_dir, force=force)
+
     parent_fd, leaf, abs_parent = open_pinned_parent_dir(out_dir, create_missing=True, dir_mode=0o755)
     stage_parent_name: str | None = None
     stage_parent_fd: int | None = None
