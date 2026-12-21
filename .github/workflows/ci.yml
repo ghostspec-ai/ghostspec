@@ -38,6 +38,10 @@ jobs:
           s02 = json.loads(pathlib.Path("schemas/ghostspec-v0.2.schema.json").read_text())
           v02 = jsonschema.Draft202012Validator(s02)
           jsonschema.Draft202012Validator.check_schema(s02)
+          for aux in ("schemas/trace.v1.schema.json", "schemas/verify-receipt.v1.schema.json"):
+              jsonschema.Draft202012Validator.check_schema(json.loads(pathlib.Path(aux).read_text()))
+          ex_wt = json.loads(pathlib.Path("examples/quickstart-walkthrough/csv-totals.ghostspec.json").read_text())
+          v02.validate(ex_wt)
           ex_mt = json.loads(pathlib.Path("examples/amex-to-mt940.ghostspec.json").read_text())
           ex_auth = json.loads(pathlib.Path("examples/browser-auth-token-service.ghostspec.json").read_text())
           ex_api = json.loads(pathlib.Path("examples/stateful-review-api.ghostspec.json").read_text())
@@ -115,6 +119,8 @@ jobs:
                   "ghostspec/py.typed",
                   "share/ghostspec/schemas/ghostspec-v0.1.schema.json",
                   "share/ghostspec/schemas/ghostspec-v0.2.schema.json",
+                  "share/ghostspec/schemas/trace.v1.schema.json",
+                  "share/ghostspec/schemas/verify-receipt.v1.schema.json",
                   "share/ghostspec/schemas/SPEC.md",
                   "share/ghostspec/skills/ghostspec-adopt/SKILL.md",
                   "share/ghostspec/skills/ghostspec-discover/SKILL.md",
@@ -159,6 +165,8 @@ jobs:
           $env:PYTHONPATH = "src"
           python -m unittest discover -s tests -p "test_validator.py" -v
           python -m unittest discover -s tests -p "test_v020_features.py" -v
+          python -m unittest discover -s tests -p "test_v021_hardening.py" -v
+          python -m unittest discover -s tests -p "test_security_hardening.py" -v
           python -m ghostspec.cli --version
           python -m ghostspec.cli validate examples/amex-to-mt940.ghostspec.json
           python -m ghostspec.cli scrub examples/amex-to-mt940.ghostspec.json

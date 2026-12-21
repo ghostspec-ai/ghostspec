@@ -27,11 +27,27 @@ jobs:
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - name: Run tests, mypy, and ruff before building artifacts
+      - name: Run tests, mypy, ruff, and Draft 2020-12 schema parity before building artifacts
         run: |
           PYTHONPATH=src python3 -m unittest discover -s tests -v
           uvx mypy --ignore-missing-imports src/ghostspec
           uvx ruff check --select F src/ghostspec tests
+          uvx --with jsonschema python3 - <<'PY'
+          import json, pathlib, jsonschema
+          for name in (
+              "schemas/ghostspec-v0.1.schema.json",
+              "schemas/ghostspec-v0.2.schema.json",
+              "schemas/trace.v1.schema.json",
+              "schemas/verify-receipt.v1.schema.json",
+          ):
+              jsonschema.Draft202012Validator.check_schema(json.loads(pathlib.Path(name).read_text()))
+          v01 = jsonschema.Draft202012Validator(json.loads(pathlib.Path("schemas/ghostspec-v0.1.schema.json").read_text()))
+          v02 = jsonschema.Draft202012Validator(json.loads(pathlib.Path("schemas/ghostspec-v0.2.schema.json").read_text()))
+          for f in sorted(pathlib.Path("examples").glob("*.ghostspec.json")):
+              v01.validate(json.loads(f.read_text()))
+          v02.validate(json.loads(pathlib.Path("examples/quickstart-walkthrough/csv-totals.ghostspec.json").read_text()))
+          print("Release Draft 2020-12 schema parity OK")
+          PY
       - name: Build sdist and wheel
         run: uv build
       - name: Validate distributions with twine check --strict
@@ -64,6 +80,8 @@ jobs:
                   "ghostspec/py.typed",
                   "share/ghostspec/schemas/ghostspec-v0.1.schema.json",
                   "share/ghostspec/schemas/ghostspec-v0.2.schema.json",
+                  "share/ghostspec/schemas/trace.v1.schema.json",
+                  "share/ghostspec/schemas/verify-receipt.v1.schema.json",
                   "share/ghostspec/schemas/SPEC.md",
                   "share/ghostspec/skills/ghostspec-adopt/SKILL.md",
                   "share/ghostspec/skills/ghostspec-discover/SKILL.md",

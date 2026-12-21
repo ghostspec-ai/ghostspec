@@ -10,8 +10,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import math
 import re
+import socket
 import time
 import urllib.error
 import urllib.parse
@@ -25,6 +27,7 @@ from .validator import _NO_REDIRECT_OPENER, BLOCKED_TLDS, MAX_RAW_SPEC_BYTES, is
 
 DEFAULT_FETCH_TIMEOUT_SECS = 15.0
 MAX_FETCH_TIMEOUT_SECS = 120.0
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _DNS_LABEL_RE = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
@@ -43,10 +46,11 @@ def normalize_sha256(value: str) -> str:
 
 
 def check_fetch_url(url: str) -> str:
-    """Enforce the fetch URL policy and return the hostname.
+    """Enforce the lexical fetch URL policy and return the hostname.
 
     https only; no userinfo; default port only; DNS hostname with an alphabetic TLD (refuses every
     IP literal, including inet_aton shorthand like `127.1` or `0x7f000001`); no internal TLDs.
+    DNS resolution to private/loopback/link-local/CGNAT IPs is separately checked before connecting.
     """
     if not isinstance(url, str) or not _PRINTABLE_ASCII_RE.fullmatch(url):
         raise ValueError("URL must be printable ASCII without whitespace.")
@@ -91,6 +95,32 @@ def _redirect_host(location: str | None, fallback_host: str) -> str:
     return host if _PRINTABLE_ASCII_RE.fullmatch(host) and len(host) <= 253 else "(non-printable host)"
 
 
+def _check_resolved_host_public(host: str) -> None:
+    """Reject DNS resolutions pointing to non-public (private, loopback, link-local, CGNAT, or reserved) IPs."""
+    if not host:
+        raise ValueError("URL has no host.")
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Download failed: could not resolve host {host!r}: {exc}") from None
+    for _fam, _stype, _proto, _canon, sockaddr in infos:
+        ip_str = sockaddr[0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+            or (ip.version == 4 and ip in _CGNAT_NET)
+        ):
+            raise ValueError(f"Host {host!r} resolved to non-public IP address {ip_str!r}; refused.")
+
+
 def download_bounded(
     url: str,
     *,
@@ -98,14 +128,17 @@ def download_bounded(
     opener: Any = None,
     max_bytes: int = MAX_RAW_SPEC_BYTES,
 ) -> bytes:
-    """GET `url` with a plain User-Agent, refusing redirects, non-200 statuses, and bodies over `max_bytes`.
+    """GET `url` with a plain User-Agent, refusing proxies, redirects, non-200 statuses, and bodies over `max_bytes`.
 
-    Does not check the URL policy; callers go through `check_fetch_url` first.
+    Does not check the lexical URL policy; callers go through `check_fetch_url` first.
     """
-    opener = _NO_REDIRECT_OPENER if opener is None else opener
+    use_default_opener = opener is None
+    opener = _NO_REDIRECT_OPENER if use_default_opener else opener
     deadline = time.monotonic() + timeout
     req = urllib.request.Request(url, headers={"User-Agent": f"ghostspec/{__version__}"}, method="GET")
     req_host = urllib.parse.urlsplit(url).hostname or ""
+    if use_default_opener:
+        _check_resolved_host_public(req_host)
     try:
         with opener.open(req, timeout=timeout) as resp:
             status = getattr(resp, "status", None)

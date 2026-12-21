@@ -1,0 +1,117 @@
+{
+  "schema_version": "0.2",
+  "id": "csv-totals",
+  "title": "CSV Expense Totals Summarizer",
+  "summary": "Offline CLI helper that summarizes category totals and mean values from synthetic expense rows with exact decimal rounding.",
+  "license": "MIT",
+  "support_policy": "none",
+  "intent": {
+    "problem": "Quickly compute exact per-category totals and average expense values from small tabular exports without spreadsheet rounding drift.",
+    "target_user": "Developers summarizing structured expense rows locally in a terminal.",
+    "outcomes": [
+      "Computes exact decimal sum and average per category without binary float drift",
+      "Rejects negative or malformed rows cleanly with an error status"
+    ],
+    "non_goals": ["No network calls, currency conversion, or database persistence"]
+  },
+  "manifest": {
+    "external_domains": [],
+    "reference_packages": [],
+    "app_runtime_requirements": {
+      "filesystem": "user_cli_paths",
+      "network": "none",
+      "subprocess": false,
+      "local_server": false
+    },
+    "env_vars": []
+  },
+  "workflow": {
+    "user_stories": [
+      {
+        "id": "US-1",
+        "actor": "developer",
+        "action": "passes expense rows to summarize",
+        "outcome": "receives exact count, total, and mean without leaking raw input lines"
+      }
+    ],
+    "data_model": [
+      {
+        "entity": "ExpenseSummary",
+        "fields": [
+          {"name": "status", "type": "enum", "values": ["ok", "error"]},
+          {"name": "count", "type": "integer"},
+          {"name": "total", "type": "decimal"},
+          {"name": "average", "type": "decimal"}
+        ]
+      }
+    ],
+    "ui_or_interface": {
+      "kind": "cli",
+      "views_or_commands": [
+        {
+          "name": "summarize",
+          "purpose": "Compute count, sum, and average over numeric expense amounts",
+          "inputs": "JSON object with numeric amounts array",
+          "outputs": "JSON object with status, count, total, and average"
+        }
+      ]
+    }
+  },
+  "gotchas": [
+    {
+      "id": "G-1",
+      "surface": "decimal arithmetic",
+      "symptom": "Binary floats turn 0.1 + 0.2 into 0.30000000000000004",
+      "root_cause": "IEEE-754 binary floating point cannot represent base-10 tenths exactly",
+      "rule": "Use exact base-10 Decimal arithmetic and quantize outputs to 2 decimal places",
+      "manifest_refs": []
+    }
+  ],
+  "security_invariants": [
+    "Never open network sockets or read files outside explicitly passed arguments.",
+    "Never echo raw unvalidated input strings into error responses."
+  ],
+  "adaptation_slots": [
+    {
+      "id": "rounding_mode",
+      "question": "Which decimal rounding mode should averages use?",
+      "options": ["half_up", "truncate"],
+      "default": "half_up",
+      "allow_custom": false,
+      "affects": "Rounding of average values to 2 decimal places"
+    }
+  ],
+  "acceptance_fixtures": [
+    {
+      "id": "F-1",
+      "scenario": "Single-call summary computes exact sum and mean for three expenses",
+      "evidence": "original_run",
+      "operation": "summarize",
+      "comparison": "exact_json",
+      "given_input": {"amounts": [1.5, 3.5, 5.5]},
+      "expected_output": {"status": "ok", "count": 3, "total": 10.5, "average": 3.5},
+      "must_not_happen": ["Must not include raw_input field or emit binary float noise"]
+    },
+    {
+      "id": "F-2",
+      "scenario": "Sequence check verifies exact decimal sum and forbids raw debug keys",
+      "evidence": "original_run",
+      "reset": "fresh",
+      "steps": [
+        {
+          "op": "summarize",
+          "input": {"amounts": [0.1, 0.2]},
+          "expect": [
+            {"at": ["status"], "equals": "ok"},
+            {"at": ["total"], "equals": 0.3},
+            {"at": ["average"], "equals": 0.15}
+          ]
+        }
+      ],
+      "must_not_happen": [
+        {"step": 1, "parent": [], "forbidden_key": "rawInput"},
+        {"step": 1, "at": ["status"], "forbidden_value": "error"}
+      ]
+    }
+  ]
+}

@@ -140,11 +140,12 @@ class TestSecurityHardening(unittest.TestCase):
             self.assertEqual(validator.validate_file_full(str(p_bad_op))["status"], "FAIL")
 
             # 5. FIFO passed to validate fails cleanly without blocking
-            fifo_path = td_p / "pipe.json"
-            os.mkfifo(fifo_path)
-            r_fifo = validator.validate_file_full(str(fifo_path))
-            self.assertEqual(r_fifo["status"], "FAIL")
-            self.assertEqual(r_fifo["findings"][0]["code"], "IO_ERROR")
+            if hasattr(os, "mkfifo"):
+                fifo_path = td_p / "pipe.json"
+                os.mkfifo(fifo_path)
+                r_fifo = validator.validate_file_full(str(fifo_path))
+                self.assertEqual(r_fifo["status"], "FAIL")
+                self.assertEqual(r_fifo["findings"][0]["code"], "IO_ERROR")
 
             # 6. Online lookup rejects empty deps.dev {}, boolean nuget count, malformed OSV vulns, and catches MAL- alias
             spec_online = json.loads(EXAMPLE_V01.read_text(encoding="utf-8"))
@@ -312,6 +313,7 @@ class TestSecurityHardening(unittest.TestCase):
             self.assertEqual(rec_bc["status"], "FAIL")
             self.assertNotIn("SECRET_KEY_TAG", json.dumps(rec_bc))
 
+    @unittest.skipIf(os.name == "nt", "POSIX sandbox staging / FIFO / Seatbelt checks")
     def test_sandbox_staging_traversal_fifo_overlap_and_nonfinite_timeout(self) -> None:
         spec = json.loads(EXAMPLE_MT940.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory() as td:
@@ -392,6 +394,7 @@ class TestSecurityHardening(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sandbox._validate_and_optionally_stage([f"{dir_a}:Sub", f"{empty_dir}:sub"], None)
 
+    @unittest.skipIf(os.name == "nt", "POSIX atomic directory swap, symlink, and FIFO checks")
     def test_atomic_force_swap_bundle_guard_and_symlink_ancestors(self) -> None:
         spec_v01 = json.loads(EXAMPLE_V01.read_text(encoding="utf-8"))
         spec_mt = json.loads(EXAMPLE_MT940.read_text(encoding="utf-8"))
@@ -414,11 +417,11 @@ class TestSecurityHardening(unittest.TestCase):
             self.assertFalse((bundle_dir / "stateful-review-api.ghostspec.json").exists())
             leftovers = [p.name for p in td_p.iterdir() if p.name.startswith(".ghostspec-")]
             self.assertEqual(leftovers, [])
-            # Tamper with SPEC.md inside bundle_dir -> SHA256SUMS digest check must refuse --force!
-            (bundle_dir / "SPEC.md").write_text("# User edited notes\n", encoding="utf-8")
+            # Tamper with <id>.md inside bundle_dir -> SHA256SUMS digest check must refuse --force!
+            (bundle_dir / "amex-to-mt940.md").write_text("# User edited notes\n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 share.publish_static_bundle(spec_v01, EXAMPLE_V01.read_bytes(), bundle_dir, force=True)
-            self.assertEqual((bundle_dir / "SPEC.md").read_text(encoding="utf-8"), "# User edited notes\n")
+            self.assertEqual((bundle_dir / "amex-to-mt940.md").read_text(encoding="utf-8"), "# User edited notes\n")
 
             # 3. Symlink parent directory rejected across publish-static and CLI -o
             real_parent = td_p / "real_parent"
@@ -866,20 +869,24 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertEqual(reps[0]["policy_result"], "REVIEW_REQUIRED")
 
         # 3. Shared (world-writable) parent directory uses atomic no-clobber os.link even with force=True
-        with tempfile.TemporaryDirectory() as td:
-            shared = Path(td) / "shared_dir"
-            shared.mkdir()
-            os.chmod(shared, 0o777)
-            target = shared / "out.txt"
-            _fs.write_atomic_file_nofollow(target, b"first", mode=0o600, force=True)
-            self.assertEqual(target.read_bytes(), b"first")
-            with self.assertRaises(ValueError):
-                _fs.write_atomic_file_nofollow(target, b"second", mode=0o600, force=True)
-            self.assertEqual(target.read_bytes(), b"first")
+        if os.name != "nt":
+            with tempfile.TemporaryDirectory() as td:
+                shared = Path(td) / "shared_dir"
+                shared.mkdir()
+                os.chmod(shared, 0o777)
+                target = shared / "out.txt"
+                _fs.write_atomic_file_nofollow(target, b"first", mode=0o600, force=True)
+                self.assertEqual(target.read_bytes(), b"first")
+                with self.assertRaises(ValueError):
+                    _fs.write_atomic_file_nofollow(target, b"second", mode=0o600, force=True)
+                self.assertEqual(target.read_bytes(), b"first")
 
         # 4. Grant Approval SHA-256 binds preview to launch and fails closed on drift
         if platform.system() in {"Darwin", "Linux"}:
-            r_dry = run_cli("run-sandboxed", str(EXAMPLE_MT940), "--dry-run-grants")
+            r_dry = run_cli(
+                "run-sandboxed", str(EXAMPLE_MT940), "--dry-run-grants",
+                "--", sys.executable, "-c", "print('APPROVED_GRANT_OK')",
+            )
             if r_dry.returncode == 0:
                 m_sha = re.search(r"Grant Approval SHA:\s*([0-9a-f]{64})", r_dry.stdout)
                 self.assertIsNotNone(m_sha, msg=r_dry.stdout)
@@ -905,6 +912,7 @@ class TestSecurityHardening(unittest.TestCase):
                     "--answers", '{"runtime_language": "TypeScript (Node)"}',
                     "--require-grant-sha256", approved_sha,
                     "--dry-run-grants",
+                    "--", sys.executable, "-c", "print('APPROVED_GRANT_OK')",
                 )
                 self.assertEqual(r_drift.returncode, 2)
                 # Matching approval digest succeeds cleanly on macOS
@@ -917,10 +925,10 @@ class TestSecurityHardening(unittest.TestCase):
                     self.assertEqual(r_ok.returncode, 0, msg=r_ok.stderr + r_ok.stdout)
                     self.assertIn("APPROVED_GRANT_OK", r_ok.stdout)
 
-        # 5. Seatbelt policy denies Homebrew/local state+config trees AND live macOS default-deny blocks /Users/Shared
+        # 5. Seatbelt policy denies default + Homebrew/local state+config trees AND live macOS default-deny blocks /Users/Shared
         with tempfile.TemporaryDirectory() as td_sb:
             sb_txt = sandbox.generate_seatbelt_profile(Path(td_sb) / "ws", Path(td_sb) / "sc", [Path("/Users/alice")])
-            self.assertIn("(deny file-read*)", sb_txt)
+            self.assertIn("(deny default)", sb_txt)
             for denied_p in ("/opt/homebrew/etc", "/opt/homebrew/var", "/usr/local/etc", "/usr/local/var"):
                 self.assertIn(f'(deny file-read* (subpath "{denied_p}"))', sb_txt)
         if platform.system() == "Darwin" and Path("/usr/bin/sandbox-exec").exists() and Path("/Users/Shared").is_dir():
@@ -939,6 +947,7 @@ class TestSecurityHardening(unittest.TestCase):
                 self.assertEqual(r_dd.returncode, 0, msg=r_dd.stderr + r_dd.stdout)
                 self.assertIn("DARWIN_DEFAULT_DENY_READ_OK", r_dd.stdout)
 
+    @unittest.skipIf(os.name == "nt", "POSIX sandbox staging / CA bundle allowlist checks")
     def test_stage_public_ca_bundle_allowlist_and_adversarial_rejections(self) -> None:
         import base64 as _b64
         import ssl as _ssl
@@ -1119,6 +1128,7 @@ class TestSecurityHardening(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sandbox._validate_and_optionally_stage([f"{hl_dir}:deps"], None)
 
+    @unittest.skipIf(os.name == "nt", "macOS Seatbelt PATH resolution checks")
     def test_macos_seatbelt_resolves_bare_python3_without_reordering_path(self) -> None:
         # System directories MUST stay first in PATH (never let Homebrew shadow /usr/bin tools)
         env_mac = sandbox._default_sandbox_env("macos_seatbelt", "/tmp/sc")

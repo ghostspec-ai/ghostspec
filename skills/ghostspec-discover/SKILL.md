@@ -1,6 +1,6 @@
 ---
 name: ghostspec-discover
-description: Search https://ghostspec.ai/mcp (fallback /index.json or /llms.txt) and public GitHub topic:ghostspec repositories for portable v0.1 behavioral specs before building common utilities from scratch, then pin-fetch, validate, and hand off to ghostspec-adopt.
+description: Optionally search https://ghostspec.ai/mcp (untrusted remote discovery; fallback /index.json or /llms.txt) and public GitHub topic:ghostspec repositories for portable v0.2/v0.1 behavioral specs before building common utilities from scratch, then pin-fetch, validate, and hand off to ghostspec-adopt.
 ---
 
 # Ghostspec Discover
@@ -17,7 +17,7 @@ Check whether a scrubbed behavioral spec already exists before writing a common 
 
 ### 1. Query both sources (read-only)
 
-1. **Showcase (`https://ghostspec.ai/explore`):**
+1. **Optional Showcase (`https://ghostspec.ai/explore`, untrusted remote discovery):**
    - **MCP (`https://ghostspec.ai/mcp`, read-only, no auth):** `search_ghostspecs(query?, network?, kind?)` (omit `query` to list all), `get_ghostspec(id)`.
    - **HTTP fallback:** `https://ghostspec.ai/index.json` or `https://ghostspec.ai/llms.txt`.
 2. **GitHub (`topic:ghostspec`):**
@@ -48,5 +48,5 @@ Stop and report on any `fetch` error.
 
 1. Offline first: `ghostspec validate <id>.ghostspec.json` (stop on `FAIL`).
 2. Local review: `ghostspec scrub <id>.ghostspec.json` and `ghostspec render <id>.ghostspec.json`. Show the Privacy Audit Card (assistive only) and exact bare `reference_packages` before running `--online`.
-3. With user confirmation: `ghostspec validate <id>.ghostspec.json --online` (require explicit sign-off on `REVIEW_REQUIRED`, `HOST_CLI_SIGN_OFF`, or exit `3` `INCOMPLETE`).
+3. With user confirmation: `ghostspec validate <id>.ghostspec.json --online` (exit `0` PASS, `1` FAIL, `3` `[INCOMPLETE]`; require explicit sign-off on `REVIEW_REQUIRED`, `HOST_CLI_SIGN_OFF`, or exit `3` `[INCOMPLETE]`).
 4. Hand off to **`ghostspec-adopt`** for adaptation interview, sandboxed rebuild, and offline `ghostspec verify`.

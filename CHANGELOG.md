@@ -2,7 +2,22 @@
 
 All notable changes to `ghostspec` are documented in this file.
 
-## [0.2.0] — Unreleased
+## [0.2.1] — Unreleased
+
+Security hardening and correctness release addressing all verified findings from multi-model adversarial audits.
+
+### Security & Sandbox Hardening
+- **macOS Seatbelt `(deny default)` + orphan process reaper (`sandbox.py`):** Rewrote `generate_seatbelt_profile` from `(allow default)` to strict `(deny default)`, blocking clipboard Mach IPC (`com.apple.pasteboard` / `pbpaste`), external process signaling (`kill`), `/dev/ttys*` reads, and `/dev/tty` writes while keeping Python/shell/localhost tests working cleanly. Added macOS teardown survivor reaping (`ps eww` + `lsof`) so `fork()->setsid()->fork()` orphans are terminated before workspace cleanup.
+- **Sandboxed brief redaction & stronger Grant Approval SHA (`sandbox.py`):** `run-sandboxed` now redacts fixture answer keys (`expected_output`, `expect`, `must_not_happen`) from `workspace/behavioral_brief.json` (`"answer_key_redacted": true`) and binds full command `argv`, `--timeout`, and per-staged-file SHA-256 digests into `Grant Approval SHA`. Added `id_rsa`, `id_ed25519`, `.pfx`, `.netrc`, `credentials.json`, and `secrets.env` to the `--stage` sensitive-file denylist.
+- **`fetch` & `scrub` hardening (`validator.py`, `fetch.py`, `scrubber.py`, `cli.py`):** Disabled ambient proxy env vars via `ProxyHandler({})` in `_NO_REDIRECT_OPENER`, added pre-connect DNS private/loopback/link-local/CGNAT IP refusal in `fetch`, aligned scoped npm `@` quoting, made `IBAN_RE` case-insensitive, added AWS Secret Access Key detection, and added `ghostspec scrub --strict`.
+
+### Correctness, Schemas & Docs
+- **Exact `Decimal` preservation (`validator.py`, `verify.py`, `share.py`, `cli.py`):** JSON numbers are now parsed with `parse_float=Decimal` and serialized verbatim via `dumps_json_exact`, preventing precision drift on high-precision decimals (e.g. `100000000000000.01` vs `.02`) across `validate`, `fmt`, and `verify`.
+- **Unified validator/verifier limits (`validator.py`, `verify.py`):** Shared `MAX_SEQUENCE_DATA_ITEMS = 128` (fixing `verify`'s 64-item mismatch) and `MAX_UNORDERED_JSON_ITEMS = 256` (now also enforced by `validate`).
+- **Trace & receipt schemas + runnable walkthrough (`schemas/`, `examples/quickstart-walkthrough/`):** Added `schemas/trace.v1.schema.json`, `schemas/verify-receipt.v1.schema.json`, documented trace/receipt formats in `schemas/SPEC.md`, and shipped a zero-dependency offline walkthrough.
+- **Clearer CLI & static share UX (`cli.py`, `share.py`, `docs/`):** `validate --online` now prints `[INCOMPLETE]` on exit `3`; `verify` reports manual prose negative counts and warns when `spec_sha256` is omitted from `trace.json`; `publish-static` writes `<spec_id>.md` instead of `SPEC.md`, displays shared raw/minified byte limits, and ships a non-chained adoption snippet.
+
+## [0.2.0] — 2026-12-21
 
 First-adopter release adding full native Windows support (all non-sandbox commands), the `v0.2` schema (100% backwards-compatible with `v0.1` specs), `ghostspec fmt`, split 64 KiB raw / 50 KB minified byte caps, full SHA-256 output, and expanded spec & publishing docs.
 

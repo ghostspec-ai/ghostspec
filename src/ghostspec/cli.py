@@ -21,6 +21,7 @@ from .validator import (
     MAX_MINIFIED_SPEC_BYTES,
     MAX_RAW_SPEC_BYTES,
     check_json_budget,
+    dumps_json_exact,
     load_json_strict,
     read_bounded,
     validate_file_full,
@@ -100,16 +101,18 @@ def cmd_validate(args: argparse.Namespace) -> int:
     res = validate_file_full(args.file, online=args.online)
     res.pop("_spec", None)
     res.pop("_raw_bytes", None)
+    is_incomplete = bool(args.online and res["status"] == "PASS" and res.get("online_incomplete"))
     if args.json:
-        print(json.dumps(res, indent=2, allow_nan=False))
+        print(dumps_json_exact(res, indent=2, ensure_ascii=False))
     else:
+        display_status = "INCOMPLETE" if is_incomplete else res["status"]
         min_s = (
             f", {res['minified_bytes']}/{MAX_MINIFIED_SPEC_BYTES} minified"
             if res.get("minified_bytes") is not None
             else ""
         )
         print(
-            f"[{res['status']}] {res['file']} ({res['bytes']} bytes{min_s}, sha256:{res['sha256']}) — "
+            f"[{display_status}] {res['file']} ({res['bytes']} bytes{min_s}, sha256:{res['sha256']}) — "
             f"{res['block_count']} block(s), {res['warn_count']} warning(s)"
         )
         for f in res["findings"]:
@@ -122,7 +125,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
             )
     if res["status"] != "PASS":
         return 1
-    if args.online and res.get("online_incomplete"):
+    if is_incomplete:
         return 3
     return 0
 
@@ -178,7 +181,11 @@ def cmd_scrub(args: argparse.Namespace) -> int:
             print("    - ghostspec scrub is assistive only; review every line above before sharing.")
             print("    - Publish only tools you own or have authority to share (check employer/client IP & NDAs).")
             print("    - Do not clone third-party products in breach of ToS/trademarks/trade secrets; specs do not clear patents.")
-    return 0 if out["status"] == "CLEAN" else 1
+    if out["status"] != "CLEAN":
+        return 1
+    if getattr(args, "strict", False) and out.get("warn_count", 0) > 0:
+        return 1
+    return 0
 
 
 def cmd_extract_signals(args: argparse.Namespace) -> int:
@@ -208,8 +215,8 @@ def cmd_compile_brief(args: argparse.Namespace) -> int:
         return 1
     try:
         answers = _load_answers(args.answers)
-        brief = compile_behavioral_brief(res["_spec"], answers)
-        rendered = json.dumps(brief, indent=2, allow_nan=False) + "\n"
+        brief = compile_behavioral_brief(res["_spec"], answers, spec_sha256=res["sha256"])
+        rendered = dumps_json_exact(brief, indent=2, ensure_ascii=False) + "\n"
         if args.output:
             _write_text_no_symlink(Path(args.output), rendered)
         else:
@@ -229,16 +236,24 @@ def cmd_verify(args: argparse.Namespace) -> int:
         receipt = error_receipt(str(exc) or type(exc).__name__)
 
     if args.json:
-        print(json.dumps(receipt, indent=2, allow_nan=False))
+        print(dumps_json_exact(receipt, indent=2, ensure_ascii=False))
     else:
         if receipt.get("error"):
             print(f"[FAIL] Verify: {receipt['error']}")
         else:
+            manual_neg = int(receipt.get("prose_negatives_manual_total", 0))
+            manual_note = (
+                f" ({manual_neg} prose negative(s) require manual review)"
+                if manual_neg > 0
+                else ""
+            )
             print(
                 f"[{receipt['status']}] Verify {receipt['spec_id']} (v{receipt['schema_version']}, adapter={receipt['adapter']}) — "
                 f"{receipt['passed_count']}/{receipt['active_count']} active fixture(s) passed, "
-                f"{len(receipt['skipped_by_choice'])} skipped by choice"
+                f"{len(receipt['skipped_by_choice'])} skipped by choice{manual_note}"
             )
+            for warn_msg in receipt.get("warnings") or []:
+                print(f"  ! WARN: {warn_msg}")
             for sk in receipt["skipped_by_choice"]:
                 print(f"  ~ SKIP {sk['id']}: {sk['reason']}")
             for r in receipt["results"]:
@@ -335,7 +350,7 @@ def cmd_fmt(args: argparse.Namespace) -> int:
             write_atomic_file_nofollow(Path(target_str), formatted_bytes, mode=write_mode, force=True, create_parents=True)
         except (ValueError, OSError) as exc:
             return _emit_error(exc)
-        min_len = len(json.dumps(parsed, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+        min_len = len(dumps_json_exact(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         budget_note = (
             f"within {MAX_RAW_SPEC_BYTES}-byte raw & {MAX_MINIFIED_SPEC_BYTES}-byte minified limits"
             if len(formatted_bytes) <= MAX_RAW_SPEC_BYTES and min_len <= MAX_MINIFIED_SPEC_BYTES
@@ -419,6 +434,7 @@ def main(argv: list[str] | None = None) -> int:
     p_scr.add_argument("file")
     p_scr.add_argument("--client-terms", default="", help="Comma-separated internal/client terms to assert absent")
     p_scr.add_argument("--client-terms-file", default="", help="Local file of private client/internal terms (newline or comma separated; keeps terms out of shell history)")
+    p_scr.add_argument("--strict", action="store_true", help="Exit non-zero on WARN findings as well as BLOCK findings")
     p_scr.add_argument("--json", action="store_true")
     p_scr.set_defaults(func=cmd_scrub)
 
@@ -469,13 +485,13 @@ def main(argv: list[str] | None = None) -> int:
     p_fmt.add_argument("--check", action="store_true", help="Exit 1 if the file is not already canonically formatted")
     p_fmt.set_defaults(func=cmd_fmt)
 
-    p_pub = sub.add_parser("publish-static", help="Validate, privacy-scrub, and generate atomic static sharing bundle (index.html, JSON, SPEC.md, SHA256SUMS)")
+    p_pub = sub.add_parser("publish-static", help="Validate, privacy-scrub, and generate atomic static sharing bundle (index.html, JSON, <id>.md, SHA256SUMS)")
     p_pub.add_argument("file")
     p_pub.add_argument("--out", required=True, help="Output directory for static bundle")
     p_pub.add_argument("--client-terms", default="", help="Comma-separated internal/client terms to assert absent before publishing")
     p_pub.add_argument("--client-terms-file", default="", help="Local file of private client/internal terms to assert absent before publishing")
     p_pub.add_argument("--online", action="store_true", help="Run online package verification after local validation and privacy scrub")
-    p_pub.add_argument("--force", action="store_true", help="Replace an existing non-empty output directory")
+    p_pub.add_argument("--force", action="store_true", help="POSIX only: atomically replace an unmodified identified Ghostspec bundle (refused on Windows or unrecognized directories)")
     p_pub.set_defaults(func=cmd_publish_static)
 
     args = ap.parse_args(raw_argv)

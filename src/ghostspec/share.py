@@ -28,6 +28,7 @@ from ._fs import (
     validate_windows_filename,
     write_all_fd,
 )
+from .validator import MAX_MINIFIED_SPEC_BYTES, MAX_RAW_SPEC_BYTES, dumps_json_exact
 
 _STATIC_BUNDLE_CSS = STATIC_SHARE_CSS + ".gs-scope .gs-list{margin:0;padding-left:1.25rem;display:flex;flex-direction:column;gap:var(--gs-space-2)}"
 _STYLE_CSP_HASH = base64.b64encode(hashlib.sha256(_STATIC_BUNDLE_CSS.encode("utf-8")).digest()).decode("ascii")
@@ -60,7 +61,7 @@ def escape_code_span(s: str) -> str:
 
 
 def _compact_json(val: Any, limit: int = 220) -> str:
-    s = json.dumps(val, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    s = dumps_json_exact(val, ensure_ascii=False, separators=(",", ":"))
     if len(s) > limit:
         return s[: limit - 1] + "…"
     return s
@@ -69,19 +70,20 @@ def _compact_json(val: Any, limit: int = 220) -> str:
 def format_spec_json(obj: Any, *, max_line_width: int = 88, indent: int = 2, minify: bool = False) -> str:
     """Format a Ghostspec JSON value into a deterministic compact-but-readable layout (LF line endings).
 
+    Preserves exact `Decimal` numeric tokens verbatim without IEEE-754 float precision drift.
     Collapses short objects/arrays onto one line when their single-line form fits within `max_line_width`,
-    recovering ~15-25% of the 50,000-byte raw spec budget while keeping the spec easy to read before sharing.
+    recovering ~15-25% of the raw spec budget while keeping the spec easy to read before sharing.
     With `minify=True`, emits minimal RFC 8259 JSON with no extraneous whitespace.
     """
     if minify:
-        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+        return dumps_json_exact(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
 
     def _dump(val: Any, level: int) -> str:
         if not isinstance(val, (dict, list)):
-            return json.dumps(val, ensure_ascii=False, allow_nan=False)
+            return dumps_json_exact(val, ensure_ascii=False)
         if not val:
             return "{}" if isinstance(val, dict) else "[]"
-        inline = json.dumps(val, ensure_ascii=False, separators=(", ", ": "), allow_nan=False)
+        inline = dumps_json_exact(val, ensure_ascii=False, separators=(", ", ": "))
         if level > 0 and (level * indent + len(inline)) <= max_line_width:
             return inline
         pad = " " * (level * indent)
@@ -352,8 +354,9 @@ def render_static_html(
     manifest = spec["manifest"]
     app_req = manifest["app_runtime_requirements"]
     if spec_bytes is None:
-        spec_bytes = len(json.dumps(spec, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+        spec_bytes = len(dumps_json_exact(spec, ensure_ascii=False).encode("utf-8"))
     size_kb = f"{spec_bytes / 1000:.1f} KB"
+    md_filename = f"{spec['id']}.md"
 
     domains_html = _html_chips(
         [f"{e(d['domain'])} ({e(d['auth_type'])})" for d in manifest["external_domains"]],
@@ -414,9 +417,7 @@ def render_static_html(
         else ""
     )
     size_limit_label = (
-        "50,000 bytes (50 KB) minified / 65,536 bytes raw limit"
-        if spec.get("schema_version") == "0.2"
-        else "50,000 bytes (50 KB) limit"
+        f"{MAX_MINIFIED_SPEC_BYTES:,} bytes (50 KB) minified / {MAX_RAW_SPEC_BYTES:,} bytes (64 KiB) raw limit"
     )
 
     gotchas_html = _render_gotchas_html(spec["gotchas"])
@@ -425,11 +426,15 @@ def render_static_html(
     fixtures_html = _render_fixtures_html(spec["acceptance_fixtures"])
 
     adopt_cmd = (
-        f"ghostspec validate {json_filename} && \\\n"
-        f"ghostspec validate {json_filename} --online && \\\n"
-        f"ghostspec compile-brief {json_filename} -o behavioral_brief.json && \\\n"
-        f"ghostspec run-sandboxed {json_filename} --dry-run-grants && \\\n"
-        f"ghostspec verify {json_filename} trace.json"
+        f"# 1. Validate offline (and optionally check public packages online)\n"
+        f"ghostspec validate {json_filename}\n"
+        f"ghostspec validate {json_filename} --online\n\n"
+        f"# 2. Compile choices & preview sandbox grants\n"
+        f"ghostspec compile-brief {json_filename} -o behavioral_brief.json\n"
+        f"ghostspec run-sandboxed {json_filename} --stage rebuilt:. --dry-run-grants -- python3 run_tests.py --out trace.json\n\n"
+        f"# 3. After approving the Grant Approval SHA, run tests in the sandbox & grade offline\n"
+        f"ghostspec run-sandboxed {json_filename} --stage rebuilt:. --require-grant-sha256 <grant-sha> --keep-dir -- python3 run_tests.py --out trace.json\n"
+        f"ghostspec verify {json_filename} <kept-workspace-dir>/trace.json"
     )
 
     return f"""<!doctype html>
@@ -467,7 +472,7 @@ def render_static_html(
       <p class="gs-lead">{e(spec['summary'])}</p>
       <div class="gs-cluster">
         <a class="gs-button" href="{e(json_filename)}" download>Download {e(json_filename)}</a>
-        <a class="gs-button gs-button-secondary" href="SPEC.md">Read Markdown</a>
+        <a class="gs-button gs-button-secondary" href="{e(md_filename)}">Read Markdown</a>
         <a class="gs-button gs-button-secondary" href="SHA256SUMS">SHA-256</a>
       </div>
     </section>
@@ -620,11 +625,16 @@ def _identify_ghostspec_bundle(parent_fd: int, name: str) -> tuple[bool, tuple[i
         if len(entries) != 4:
             return False, identity, set()
         entry_set = set(entries)
-        required = {"index.html", "SPEC.md", "SHA256SUMS"}
+        required = {"index.html", "SHA256SUMS"}
         if not required.issubset(entry_set):
             return False, identity, set()
         json_files = [e for e in entries if e.endswith(".ghostspec.json")]
-        if len(json_files) != 1:
+        md_files = [e for e in entries if e.endswith(".md")]
+        if len(json_files) != 1 or len(md_files) != 1:
+            return False, identity, set()
+        expected_md = md_files[0]
+        spec_id_prefix = json_files[0][: -len(".ghostspec.json")]
+        if expected_md not in {f"{spec_id_prefix}.md", "SPEC.md"}:
             return False, identity, set()
         for e in entries:
             st_e = os.lstat(e, dir_fd=dfd)
@@ -652,7 +662,7 @@ def _identify_ghostspec_bundle(parent_fd: int, name: str) -> tuple[bool, tuple[i
             if m is None:
                 return False, identity, set()
             expected_digests[m.group(2)] = m.group(1)
-        if set(expected_digests.keys()) != {json_files[0], "SPEC.md", "index.html"}:
+        if set(expected_digests.keys()) != {json_files[0], expected_md, "index.html"}:
             return False, identity, set()
         for fname, exp_sha in expected_digests.items():
             actual_sha = _sha256_regular_fd(dfd, fname)
@@ -687,7 +697,9 @@ def _publish_static_bundle_windows(
     abs_parent, leaf = prepare_windows_parent_dir(out_dir, create_missing=True)
     target = abs_parent / leaf
     json_filename = f"{spec['id']}.ghostspec.json"
+    md_filename = f"{spec['id']}.md"
     validate_windows_filename(json_filename, target / json_filename, is_leaf=True)
+    validate_windows_filename(md_filename, target / md_filename, is_leaf=True)
 
     existing_empty_dir = False
     try:
@@ -728,14 +740,14 @@ def _publish_static_bundle_windows(
     html_sha = hashlib.sha256(html_bytes).hexdigest()
     sums_bytes = (
         f"{json_sha}  {json_filename}\n"
-        f"{md_sha}  SPEC.md\n"
+        f"{md_sha}  {md_filename}\n"
         f"{html_sha}  index.html\n"
     ).encode("utf-8")
 
     committed = False
     try:
         _write_windows_stage_file(stage_dir, json_filename, raw_bytes)
-        _write_windows_stage_file(stage_dir, "SPEC.md", md_bytes)
+        _write_windows_stage_file(stage_dir, md_filename, md_bytes)
         _write_windows_stage_file(stage_dir, "index.html", html_bytes)
         _write_windows_stage_file(stage_dir, "SHA256SUMS", sums_bytes)
         if existing_empty_dir:
@@ -759,10 +771,10 @@ def _publish_static_bundle_windows(
 
     return {
         "out_dir": str(target.resolve()),
-        "files": [json_filename, "index.html", "SPEC.md", "SHA256SUMS"],
+        "files": [json_filename, "index.html", md_filename, "SHA256SUMS"],
         "checksums": {
             json_filename: json_sha,
-            "SPEC.md": md_sha,
+            md_filename: md_sha,
             "index.html": html_sha,
         },
         "sha256": json_sha,
@@ -788,7 +800,8 @@ def publish_static_bundle(spec: dict[str, Any], raw_bytes: bytes, out_dir: Path,
     created_bundle_child = False
     bundle_identity: tuple[int, int] | None = None
     json_filename = f"{spec['id']}.ghostspec.json"
-    staged_files = {json_filename, "SPEC.md", "index.html", "SHA256SUMS"}
+    md_filename = f"{spec['id']}.md"
+    staged_files = {json_filename, md_filename, "index.html", "SHA256SUMS"}
     preserved_previous: dict[str, Any] | None = None
 
     try:
@@ -831,7 +844,7 @@ def publish_static_bundle(spec: dict[str, Any], raw_bytes: bytes, out_dir: Path,
         html_sha = hashlib.sha256(html_bytes).hexdigest()
         sums_bytes = (
             f"{json_sha}  {json_filename}\n"
-            f"{md_sha}  SPEC.md\n"
+            f"{md_sha}  {md_filename}\n"
             f"{html_sha}  index.html\n"
         ).encode("utf-8")
 
@@ -840,7 +853,7 @@ def publish_static_bundle(spec: dict[str, Any], raw_bytes: bytes, out_dir: Path,
             st_stage = os.fstat(stage_fd)
             bundle_identity = (st_stage.st_dev, st_stage.st_ino)
             _write_stage_file(stage_fd, json_filename, raw_bytes, 0o644)
-            _write_stage_file(stage_fd, "SPEC.md", md_bytes, 0o644)
+            _write_stage_file(stage_fd, md_filename, md_bytes, 0o644)
             _write_stage_file(stage_fd, "index.html", html_bytes, 0o644)
             _write_stage_file(stage_fd, "SHA256SUMS", sums_bytes, 0o644)
             os.fchmod(stage_fd, 0o755)
@@ -926,10 +939,10 @@ def publish_static_bundle(spec: dict[str, Any], raw_bytes: bytes, out_dir: Path,
 
     result: dict[str, Any] = {
         "out_dir": str((abs_parent / leaf).resolve()),
-        "files": [json_filename, "index.html", "SPEC.md", "SHA256SUMS"],
+        "files": [json_filename, "index.html", md_filename, "SHA256SUMS"],
         "checksums": {
             json_filename: json_sha,
-            "SPEC.md": md_sha,
+            md_filename: md_sha,
             "index.html": html_sha,
         },
         "sha256": json_sha,

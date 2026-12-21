@@ -47,6 +47,7 @@ PEM_PRIVATE_KEY_RE = re.compile(
 SECRET_PATTERNS = [
     (PEM_PRIVATE_KEY_RE, "PEM Private Key"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AWS Access Key ID"),
+    (re.compile(r"(?i)\baws[_-]?secret[_-]?(?:access[_-]?)?key\b['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9/+=]{40}['\"]?"), "AWS Secret Access Key"),
     (re.compile(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b"), "GitHub token"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"), "GitHub fine-grained PAT"),
     (re.compile(r"\b(sk|rk)_(live|test)_[A-Za-z0-9]{16,}\b"), "Stripe API key"),
@@ -59,7 +60,7 @@ SECRET_PATTERNS = [
     (re.compile(r"(?i)\b(api[_-]?key|secret|token|password|passwd)\b['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9_/+=-]{16,}['\"]?"), "Hardcoded credential assignment"),
 ]
 
-IBAN_RE = re.compile(r"\b([A-Z]{2}\d{2}[A-Z0-9]{11,30})\b")
+IBAN_RE = re.compile(r"\b([A-Z]{2}\d{2}[A-Z0-9]{11,30})\b", re.IGNORECASE)
 UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
 HIGH_ENTROPY_RE = re.compile(r"(?<![A-Za-z0-9_/+=-])[A-Za-z0-9_/+=-]{24,120}(?![A-Za-z0-9_/+=-])")
 SYNTHETIC_IBAN_PREFIXES = ("NL00BANK", "XX00", "DE00BANK", "GB00BANK")
@@ -165,6 +166,27 @@ def _internal_url_host(raw_url: str) -> str:
     return host if (host and is_internal_hostname(host)) else ""
 
 
+def _iban_mod97_valid(tok: str) -> bool:
+    rearranged = (tok[4:] + tok[:4]).upper()
+    rem = 0
+    for ch in rearranged:
+        if ch.isdigit():
+            rem = (rem * 10 + (ord(ch) - 48)) % 97
+        elif "A" <= ch <= "Z":
+            rem = (rem * 100 + (ord(ch) - 55)) % 97
+        else:
+            return False
+    return rem == 1
+
+
+def _is_real_iban_candidate(tok: str) -> bool:
+    if tok.upper().startswith(SYNTHETIC_IBAN_PREFIXES):
+        return False
+    if sum(ch.isdigit() for ch in tok[4:]) < 4:
+        return False
+    return tok.isupper() or tok.islower() or _iban_mod97_valid(tok)
+
+
 def _is_high_entropy_token(tok: str) -> bool:
     return (
         any(c.isdigit() for c in tok)
@@ -192,7 +214,7 @@ def scrub_text(
         for m in pat.finditer(text):
             add("SECRET_LEAK", f"Possible {label} near offset {m.start()}.")
     for m in IBAN_RE.finditer(text):
-        if not m.group(1).startswith(SYNTHETIC_IBAN_PREFIXES):
+        if _is_real_iban_candidate(m.group(1)):
             add("IBAN_LEAK", f"Possible real IBAN near offset {m.start()}.")
     for m in IPV4_RE.finditer(text):
         ip = m.group(0)
@@ -488,7 +510,7 @@ def redact_spans(text: str, client_terms: list[str] | None = None) -> str:
     out = text
     for pat, label in SECRET_PATTERNS:
         out = pat.sub(f"[REDACTED:{label}]", out)
-    out = IBAN_RE.sub(lambda m: m.group(1) if m.group(1).startswith(SYNTHETIC_IBAN_PREFIXES) else "[REDACTED:IBAN]", out)
+    out = IBAN_RE.sub(lambda m: "[REDACTED:IBAN]" if _is_real_iban_candidate(m.group(1)) else m.group(1), out)
     out = IPV4_RE.sub(lambda m: "[REDACTED:PRIVATE_IP]" if is_private_or_cgnat_ip(m.group(0)) else m.group(0), out)
     out = IPV6_CANDIDATE_RE.sub(lambda m: "[REDACTED:PRIVATE_IPV6]" if _is_private_ipv6_match(m) else m.group(0), out)
     out = ANY_URL_RE.sub(lambda m: "[REDACTED:INTERNAL_URL]" if _internal_url_host(m.group(0)) else m.group(0), out)

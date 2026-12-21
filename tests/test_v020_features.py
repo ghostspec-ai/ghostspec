@@ -29,7 +29,7 @@ class TestV020Features(unittest.TestCase):
         code = (
             "import sys; sys.modules['pwd'] = None; "
             "from ghostspec import cli, __version__; "
-            "assert __version__ == '0.2.0'; "
+            "assert __version__ == '0.2.1'; "
             "print('OK')"
         )
         env = dict(os.environ)
@@ -250,7 +250,7 @@ class TestV020Features(unittest.TestCase):
         self.assertIn("0.0", md_out)
         html_out = share.render_static_html(v02, "a" * 64, "demo.ghostspec.json")
         self.assertIn("rawToken", html_out)
-        self.assertIn("65,536 bytes raw limit", html_out)
+        self.assertIn("65,536 bytes (64 KiB) raw limit", html_out)
 
         # Verify v0.2 trace: 3.5 == 3.5 and 4 == 4.0 (cross-language JS/Go/Python numeric equivalence), bool!=int
         with tempfile.TemporaryDirectory() as td:

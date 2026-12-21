@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ghostspec.ai/schemas/verify-receipt.v1.schema.json",
+  "title": "Ghostspec Offline Verification Receipt (v1)",
+  "description": "Deterministic JSON receipt emitted by `ghostspec verify --json` (success/failure grading or fail-closed error receipt).",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "spec_id",
+        "schema_version",
+        "spec_sha256",
+        "spec_sha256_bound",
+        "trace_sha256",
+        "adapter",
+        "resolved_adaptation_choices",
+        "active_count",
+        "passed_count",
+        "failed_count",
+        "prose_negatives_manual_total",
+        "warnings",
+        "skipped_by_choice",
+        "results"
+      ],
+      "properties": {
+        "status": { "type": "string", "enum": ["PASS", "FAIL"] },
+        "spec_id": { "type": "string" },
+        "schema_version": { "type": "string", "enum": ["0.1", "0.2"] },
+        "spec_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "spec_sha256_bound": { "type": "boolean" },
+        "trace_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "adapter": { "type": "string" },
+        "resolved_adaptation_choices": { "type": "object", "additionalProperties": { "type": "string" } },
+        "active_count": { "type": "integer", "minimum": 0 },
+        "passed_count": { "type": "integer", "minimum": 0 },
+        "failed_count": { "type": "integer", "minimum": 0 },
+        "prose_negatives_manual_total": { "type": "integer", "minimum": 0 },
+        "warnings": { "type": "array", "items": { "type": "string" } },
+        "skipped_by_choice": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "reason"],
+            "properties": {
+              "id": { "type": "string" },
+              "reason": { "type": "string" }
+            }
+          }
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "kind", "evidence", "status", "checks_passed", "negatives_checked", "errors"],
+            "properties": {
+              "id": { "type": "string" },
+              "kind": { "type": "string", "enum": ["single_call", "sequence"] },
+              "evidence": { "type": "string", "enum": ["original_run", "contract_derived", "unspecified"] },
+              "status": { "type": "string", "enum": ["PASS", "FAIL"] },
+              "checks_passed": { "type": "integer", "minimum": 0 },
+              "negatives_checked": { "type": "integer", "minimum": 0 },
+              "prose_negatives_manual": { "type": "integer", "minimum": 0 },
+              "errors": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "error",
+        "spec_sha256",
+        "trace_sha256",
+        "active_count",
+        "passed_count",
+        "failed_count",
+        "skipped_by_choice",
+        "results"
+      ],
+      "properties": {
+        "status": { "const": "FAIL" },
+        "error": { "type": "string", "minLength": 1 },
+        "spec_id": { "type": "string" },
+        "schema_version": { "type": "string", "enum": ["0.1", "0.2"] },
+        "spec_sha256": { "type": ["string", "null"] },
+        "trace_sha256": { "type": ["string", "null"] },
+        "active_count": { "type": "integer", "minimum": 0 },
+        "passed_count": { "const": 0 },
+        "failed_count": { "type": "integer", "minimum": 0 },
+        "skipped_by_choice": { "type": "array" },
+        "results": { "type": "array", "maxItems": 0 }
+      }
+    }
+  ]
+}

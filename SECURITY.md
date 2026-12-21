@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security fixes are released on the latest `0.1.x` release.
+Security fixes are released on the latest `0.2.x` release.
 
 ## Reporting a Vulnerability
 

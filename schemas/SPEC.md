@@ -1,6 +1,6 @@
 # Ghostspec Format & Deterministic Security Contract
 
-**Package:** `ghostspec` `v0.2.0` · **Canonical Schemas:** [ghostspec-v0.2.schema.json](ghostspec-v0.2.schema.json) (`schema_version: "0.2"`, recommended) & [ghostspec-v0.1.schema.json](ghostspec-v0.1.schema.json) (`schema_version: "0.1"`, fully supported for backwards compatibility)
+**Package:** `ghostspec` `v0.2.1` · **Canonical Schemas:** [ghostspec-v0.2.schema.json](ghostspec-v0.2.schema.json) (`schema_version: "0.2"`, recommended) & [ghostspec-v0.1.schema.json](ghostspec-v0.1.schema.json) (`schema_version: "0.1"`, fully supported for backwards compatibility) · **Trace & Receipt Schemas:** [trace.v1.schema.json](trace.v1.schema.json) · [verify-receipt.v1.schema.json](verify-receipt.v1.schema.json)
 
 ## Core Invariants
 
@@ -11,8 +11,8 @@
 
 ## Capabilities & `v0.1` vs `v0.2`
 
-- **Single-call & bounded sequence fixtures:** Single-call (`exact_bytes`, `exact_json`, `subset_json`, `unordered_json`) or `1..12` step sequences (`reset: "fresh"`, `op`, `input`, `inject`, `bind`, `expect` key/index selectors).
-  - **`v0.2` finite decimals:** Sequence `Data` scalars accept `null`, `boolean`, finite JSON numbers in `[-2^53+1, 2^53-1]` (e.g. `3.5`), and strings up to 240 chars. `ghostspec verify` compares finite numbers via exact normalized `Decimal` equality (`3 == 3.0`, `-0.0 == 0.0`, `3.5 == 3.5`) across JS/Go/Python while still forbidding `bool`/`int` coercion and `NaN`/`Infinity`.
+- **Single-call & bounded sequence fixtures:** Single-call (`exact_bytes`, `exact_json`, `subset_json`, `unordered_json` — arrays in `unordered_json` capped at `256` items in both `validate` and `verify`) or `1..12` step sequences (`reset: "fresh"`, `op`, `input` arrays capped at `128` items in both `validate` and `verify`, `inject`, `bind`, `expect` key/index selectors).
+  - **`v0.2` exact decimals:** Sequence `Data` scalars accept `null`, `boolean`, finite JSON numbers in `[-2^53+1, 2^53-1]` (e.g. `3.5`, `100000000000000.01`), and strings up to 240 chars. Numbers are parsed and preserved as exact base-10 `Decimal` tokens across `validate`, `fmt`, and `verify` (normalized equality `3 == 3.0`, `-0.0 == 0.0`, `3.5 == 3.50`, `100000000000000.01 != 100000000000000.02`, zero `bool`/`int` coercion, `NaN`/`Infinity` forbidden).
   - **`v0.1` strict integers:** `schema_version: "0.1"` keeps integers-only in sequence `Data` and strict `int != float` type equality for full backwards compatibility.
 - **Data-model fields:** `workflow.data_model[].fields[]` requires `name` (1–60 chars) and `type` (1–60 chars), with optional `invariants` (up to 200 chars). In **`v0.2`**, fields also support optional `values` (`1..25` enum strings, 1–60 chars each).
 - **Offline trace grader (`ghostspec verify`):** Grades bounded observation traces (`<= 2 MiB`) deterministically against active fixtures and `skipped_by_choice` without executing spec code.
@@ -39,3 +39,13 @@ Every fixture tags its provenance with `evidence`:
 | `{"step": N, "at": [...], "forbidden_value": X}` *(or `differs_from`)* | `at` resolves on step `N` **and** its value does not equal `X` | `at` is missing **or** its value equals `X` | `steps[N-1].response` contains path `at` |
 | `{"calls_to": <target>, "count": 0}` | `observed_calls[<target>]` is present and equals `0` | `observed_calls` or the target key is missing, **or** count is non-zero | `observed_calls` object includes `"domain:<host>"`, `"service:<id>"`, or `"cli:<name>"` |
 | Prose string *(single-call fixtures only)* | N/A (human review) | N/A (`prose_negatives_manual` count) | None |
+
+## Observation Trace (`trace.json`) & Verification Receipt Contract
+
+Adopter test runners write a bounded JSON trace (`<= 2 MiB`, `<= 50,000` nodes; schema: [trace.v1.schema.json](trace.v1.schema.json)) graded offline by `ghostspec verify`:
+
+- **Envelope:** `trace_version` (`"0.1"` for `v0.1` specs; `"0.1"` or `"0.2"` for `v0.2` specs), `spec_id`, `adapter` (ASCII label `1..80` chars), `cases` (object mapping active fixture IDs), plus optional `spec_sha256` (recommended — omission emits a warning and sets `spec_sha256_bound: false`) and `resolved_adaptation_choices`.
+- **Single-call case (`cases["F-1"]`):** `{"actual_output": <value>, "observed_calls": {"domain:...": 0}}` (`observed_calls` required when mocks are declared).
+- **Sequence case (`cases["F-2"]`):** `{"steps": [{"op": "...", "input": <value>, "response": <value>}], "observed_calls": {...}}` (`observed_calls` required when mocks or `calls_to` negatives are declared).
+- **Sandboxed brief redaction:** Inside `ghostspec run-sandboxed`, `workspace/behavioral_brief.json` strips `expected_output`, `expect`, and `must_not_happen` (`"answer_key_redacted": true`) so test runners only receive fixture inputs, mocks, and capture bindings.
+- **Receipt (`ghostspec verify --json`, schema: [verify-receipt.v1.schema.json](verify-receipt.v1.schema.json)):** Emits `status` (`PASS` | `FAIL`), `spec_id`, `schema_version`, `spec_sha256`, `spec_sha256_bound`, `trace_sha256`, `adapter`, `resolved_adaptation_choices`, `active_count`, `passed_count`, `failed_count`, `prose_negatives_manual_total`, `warnings`, `skipped_by_choice`, and per-fixture `results[]` (or fail-closed error receipt with `error` and `results: []`).

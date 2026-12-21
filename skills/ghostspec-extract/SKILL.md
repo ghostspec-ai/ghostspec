@@ -70,10 +70,10 @@ Stop until both exit 0 (`PASS` and `CLEAN` — *0 secrets detected*) and the cre
 - **Decentralized GitHub publishing:**
   1. Add `*.ghostspec.json -text` to `.gitattributes` so Git never converts LF/CRLF line endings.
   2. Run `ghostspec fmt <slug>.ghostspec.json -i`, confirm `ghostspec validate` and `ghostspec scrub` pass, commit `<slug>.ghostspec.json` at repo root (or `.ghostspec/<slug>.ghostspec.json`), and add the **`ghostspec`** topic.
-  3. Copy the full 64-char SHA-256 from `ghostspec validate` (or hash the committed blob: `git show HEAD:<slug>.ghostspec.json | shasum -a 256` on macOS/Linux, `(Get-FileHash -Algorithm SHA256 <slug>.ghostspec.json).Hash.ToLower()` in PowerShell after `-text`), pair with `git rev-parse HEAD`, add the 40-char commit-SHA-pinned `ghostspec fetch` snippet to your README, and verify the pushed raw URL with `ghostspec fetch`:
+  3. Copy the full 64-char SHA-256 from `ghostspec validate` (or hash the committed blob: `git show HEAD:<slug>.ghostspec.json | shasum -a 256` on macOS/Linux, `(Get-FileHash -Algorithm SHA256 <slug>.ghostspec.json).Hash.ToLower()` in PowerShell after `-text`), pair with `git rev-parse HEAD`, add the 40-char commit-SHA-pinned `ghostspec fetch` snippet to your README, and verify the pushed raw URL into a temporary file:
   ```bash
   ghostspec fetch \
     https://raw.githubusercontent.com/<owner>/<repo>/<commit-sha>/<slug>.ghostspec.json \
-    --sha256 <sha256> -o <slug>.ghostspec.json
-  ghostspec validate <slug>.ghostspec.json --online
+    --sha256 <sha256> -o /tmp/check.ghostspec.json
+  ghostspec validate /tmp/check.ghostspec.json --online
   ```

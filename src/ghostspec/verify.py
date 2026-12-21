@@ -13,6 +13,8 @@ from .validator import (
     MAX_DATA_NODES_PER_SEQUENCE,
     MAX_JSON_DEPTH,
     MAX_SAFE_INT,
+    MAX_SEQUENCE_DATA_ITEMS,
+    MAX_UNORDERED_JSON_ITEMS,
     is_strict_bool,
     is_strict_int,
     load_json_strict,
@@ -23,7 +25,7 @@ from .validator import (
 MAX_TRACE_BYTES = 2_097_152
 MAX_TRACE_NODES = 50_000
 MAX_TRACE_STRING_LEN = 65_536
-MAX_UNORDERED_LIST_LEN = 256
+MAX_UNORDERED_LIST_LEN = MAX_UNORDERED_JSON_ITEMS
 MAX_ERRORS_PER_CASE = 32
 CAPTURE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$", re.ASCII)
 ADAPTER_LABEL_RE = re.compile(r"^[A-Za-z0-9._:/ -]{1,80}$", re.ASCII)
@@ -50,6 +52,9 @@ def _check_trace_budget_and_surrogates(obj: Any) -> None:
                 raise ValueError("Trace contains forbidden lone UTF-16 surrogate code point.")
             if len(cur) > MAX_TRACE_STRING_LEN:
                 raise ValueError(f"Trace string exceeds maximum length ({MAX_TRACE_STRING_LEN}).")
+        elif isinstance(cur, Decimal):
+            if not cur.is_finite():
+                raise ValueError("Trace contains non-finite decimal.")
         elif isinstance(cur, float) and not math.isfinite(cur):
             raise ValueError("Trace contains non-finite float.")
         elif isinstance(cur, dict):
@@ -92,6 +97,14 @@ def _count_and_validate_seq_value(
                 errors.append(f"{label}: integer out of safe Data range.")
                 return nodes
             continue
+        if isinstance(cur, Decimal):
+            if not cur.is_finite():
+                errors.append(f"{label}: invalid float value.")
+                return nodes
+            if strict_input and (not allow_float_input or not (-MAX_SAFE_INT <= cur <= MAX_SAFE_INT)):
+                errors.append(f"{label}: invalid float value.")
+                return nodes
+            continue
         if isinstance(cur, float):
             if not math.isfinite(cur):
                 errors.append(f"{label}: invalid float value.")
@@ -106,7 +119,7 @@ def _count_and_validate_seq_value(
                 return nodes
             continue
         if isinstance(cur, list):
-            max_items = 64 if strict_input else 128
+            max_items = MAX_SEQUENCE_DATA_ITEMS if strict_input else 128
             if len(cur) > max_items:
                 errors.append(f"{label}: array exceeds {max_items} elements.")
                 return nodes
@@ -144,9 +157,13 @@ def _validate_observed_calls(obs_calls: Any, errors: list[str]) -> dict[str, int
     return clean
 
 
-def _normalize_decimal(val: int | float) -> Decimal | None:
+def _normalize_decimal(val: int | float | Decimal) -> Decimal | None:
     if is_strict_bool(val):
         return None
+    if isinstance(val, Decimal):
+        if not val.is_finite():
+            return None
+        return Decimal(0) if val == 0 else val.normalize()
     if isinstance(val, float) and not math.isfinite(val):
         return None
     try:
@@ -159,18 +176,22 @@ def _normalize_decimal(val: int | float) -> Decimal | None:
 
 
 def _strict_equal(a: Any, b: Any, *, numeric_equiv: bool = False) -> bool:
-    """Strict JSON equality with zero bool/int coercion; optional v0.2 Decimal numeric equivalence (3 == 3.0)."""
+    """Strict JSON equality with zero bool/int coercion; exact Decimal comparison (v0.2 allows int==Decimal)."""
     if is_strict_bool(a) or is_strict_bool(b):
         return is_strict_bool(a) and is_strict_bool(b) and a == b
     if a is None or b is None:
         return a is None and b is None
-    if numeric_equiv and isinstance(a, (int, float)) and isinstance(b, (int, float)):
+    if numeric_equiv and isinstance(a, (int, float, Decimal)) and isinstance(b, (int, float, Decimal)):
+        da = _normalize_decimal(a)
+        db = _normalize_decimal(b)
+        return da is not None and db is not None and da == db
+    if isinstance(a, (float, Decimal)) and isinstance(b, (float, Decimal)):
         da = _normalize_decimal(a)
         db = _normalize_decimal(b)
         return da is not None and db is not None and da == db
     if type(a) is not type(b):
         return False
-    if isinstance(a, (int, float, str)):
+    if isinstance(a, (int, str)):
         return a == b
     if isinstance(a, list):
         return len(a) == len(b) and all(_strict_equal(x, y, numeric_equiv=numeric_equiv) for x, y in zip(a, b))
@@ -200,15 +221,18 @@ def _canonical_unordered_key(val: Any, *, numeric_equiv: bool = False) -> Any:
         return ("B", val)
     if val is None:
         return ("N", None)
-    if numeric_equiv and isinstance(val, (int, float)):
+    if numeric_equiv and isinstance(val, (int, float, Decimal)):
         dn = _normalize_decimal(val)
         if dn is None:
             raise ValueError("Unsupported non-finite numeric value in unordered comparison.")
         return ("NUM", dn)
     if is_strict_int(val):
         return ("I", val)
-    if isinstance(val, float):
-        return ("F", 0.0 if val == 0.0 else val)
+    if isinstance(val, (float, Decimal)):
+        dn = _normalize_decimal(val)
+        if dn is None:
+            raise ValueError("Unsupported non-finite numeric value in unordered comparison.")
+        return ("F", dn)
     if isinstance(val, str):
         return ("S", val)
     if isinstance(val, dict):
@@ -261,6 +285,8 @@ def _format_target_key(target: dict[str, str]) -> str:
 def _is_valid_capture_value(val: Any, *, allow_float: bool = False) -> bool:
     if is_strict_int(val):
         return -MAX_SAFE_INT <= val <= MAX_SAFE_INT
+    if allow_float and isinstance(val, Decimal):
+        return val.is_finite() and (-MAX_SAFE_INT <= val <= MAX_SAFE_INT)
     if allow_float and isinstance(val, float):
         return math.isfinite(val) and (-MAX_SAFE_INT <= val <= MAX_SAFE_INT)
     if isinstance(val, str):
@@ -518,7 +544,7 @@ def error_receipt(
     spec_sha: str | None = None,
     trace_sha: str | None = None,
 ) -> dict[str, Any]:
-    """Build a fail-closed ErrorVerifyOutput receipt matching verify_receipt.v1.schema.json."""
+    """Build a fail-closed error receipt matching schemas/verify-receipt.v1.schema.json."""
     active_n = len(brief["acceptance_fixtures"]) if brief else 0
     out: dict[str, Any] = {
         "status": "FAIL",
@@ -537,9 +563,6 @@ def error_receipt(
     return out
 
 
-_fail_receipt = error_receipt
-
-
 def verify_trace_file(
     spec_path: str,
     trace_path: str,
@@ -549,17 +572,17 @@ def verify_trace_file(
     val_res = validate_file_full(spec_path, online=False)
     spec_sha = None if val_res["sha256"] == "UNREADABLE" else val_res["sha256"]
     if val_res["status"] != "PASS" or val_res["_spec"] is None:
-        return _fail_receipt(f"Spec failed validation ({val_res['block_count']} block(s)).", spec_sha=spec_sha)
+        return error_receipt(f"Spec failed validation ({val_res['block_count']} block(s)).", spec_sha=spec_sha)
 
     spec = val_res["_spec"]
     try:
         brief = compile_behavioral_brief(spec, answers)
     except ValueError as exc:
-        return _fail_receipt(str(exc) or "Invalid adaptation answers.", spec=spec, spec_sha=spec_sha)
+        return error_receipt(str(exc) or "Invalid adaptation answers.", spec=spec, spec_sha=spec_sha)
     trace_sha: str | None = None
 
     def fail(msg: str, *, t_sha: str | None = None) -> dict[str, Any]:
-        return _fail_receipt(msg, spec=spec, brief=brief, spec_sha=spec_sha, trace_sha=trace_sha if t_sha is None else t_sha)
+        return error_receipt(msg, spec=spec, brief=brief, spec_sha=spec_sha, trace_sha=trace_sha if t_sha is None else t_sha)
 
     try:
         raw_trace, exceeded = read_bounded(trace_path, max_bytes=MAX_TRACE_BYTES, nofollow=True, label="Trace path")
@@ -603,7 +626,8 @@ def verify_trace_file(
     adapter = trace.get("adapter")
     if not isinstance(adapter, str) or ADAPTER_LABEL_RE.fullmatch(adapter) is None:
         return fail("Trace must include safe ASCII 'adapter' label (1..80 chars matching ^[A-Za-z0-9._:/ -]+$).")
-    if "spec_sha256" in trace and (not isinstance(trace["spec_sha256"], str) or trace["spec_sha256"] != val_res["sha256"]):
+    spec_sha256_bound = "spec_sha256" in trace
+    if spec_sha256_bound and (not isinstance(trace["spec_sha256"], str) or trace["spec_sha256"] != val_res["sha256"]):
         return fail("Trace spec_sha256 did not match validated spec digest.")
     if "resolved_adaptation_choices" in trace and not _strict_equal(trace["resolved_adaptation_choices"], brief["resolved_adaptation_choices"]):
         return fail("Trace resolved_adaptation_choices did not match compiled adaptation answers.")
@@ -637,17 +661,24 @@ def verify_trace_file(
 
     passed_count = sum(1 for r in results if r["status"] == "PASS")
     failed_count = len(results) - passed_count
+    prose_negatives_manual_total = sum(int(r.get("prose_negatives_manual", 0)) for r in results)
+    warnings: list[str] = []
+    if not spec_sha256_bound:
+        warnings.append("Trace omitted optional 'spec_sha256' digest binding.")
     return {
         "status": "PASS" if failed_count == 0 and passed_count == len(brief["acceptance_fixtures"]) else "FAIL",
         "spec_id": spec["id"],
         "schema_version": spec["schema_version"],
         "spec_sha256": val_res["sha256"],
+        "spec_sha256_bound": spec_sha256_bound,
         "trace_sha256": trace_sha,
         "adapter": adapter,
         "resolved_adaptation_choices": brief["resolved_adaptation_choices"],
         "active_count": len(brief["acceptance_fixtures"]),
         "passed_count": passed_count,
         "failed_count": failed_count,
+        "prose_negatives_manual_total": prose_negatives_manual_total,
+        "warnings": warnings,
         "skipped_by_choice": brief["skipped_fixtures"],
         "results": results,
     }

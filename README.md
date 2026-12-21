@@ -16,7 +16,7 @@ Browse community specs at **[ghostspec.ai/explore](https://ghostspec.ai/explore)
 - **Extract & scrub locally** — describe your tool as a small `.ghostspec.json` blueprint and scan it for leaked keys, private hosts, and personal data before sharing.
 - **Fetch & validate by hash** — pull a shared spec over HTTPS pinned to its exact SHA-256, validate its format, and optionally check listed packages online.
 - **Rebuild & test in a sandbox** — let your coding agent rebuild the tool for your stack, then run its tests offline inside a macOS or Linux OS sandbox.
-- **Verify against fixtures** — grade the rebuilt tool's observation trace offline against the spec's synthetic fixtures to confirm it behaves as specified.
+- **Verify against fixtures** — grade the rebuilt tool's observation trace offline against the spec's synthetic fixtures.
 
 *Caveat:* Automated checks catch known patterns (*0 secrets detected*) and grade synthetic fixtures—they cannot catch semantic leaks, guarantee prompt-injection immunity, or certify production security. Read [docs/how-it-works.md](docs/how-it-works.md) for the full technical architecture, CLI reference, and caveats, and [SECURITY.md](SECURITY.md) for the security model.
 
@@ -53,7 +53,7 @@ I want to turn this tool (which I built and want to share publicly) into a Ghost
 3. Stop and show me the full `.ghostspec.json` to review before publishing to a public GitHub repo tagged `topic:ghostspec` with its SHA-256.
 ```
 
-See [docs/how-it-works.md](docs/how-it-works.md) for all 10 CLI commands and `topic:ghostspec` publishing, [schemas/SPEC.md](schemas/SPEC.md) for the format contract, and [examples/](examples/) for three ready-to-run specs.
+See [docs/how-it-works.md](docs/how-it-works.md) for all 10 CLI commands and `topic:ghostspec` publishing, [schemas/SPEC.md](schemas/SPEC.md) for the format & trace contract, and [examples/quickstart-walkthrough/](examples/quickstart-walkthrough/) for a runnable offline walkthrough.
 
 ---
 

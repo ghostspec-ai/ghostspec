@@ -22,15 +22,15 @@ from ghostspec import _fs, cli, sandbox, scrubber, share, validator, verify
 EXAMPLES = {
     "amex-to-mt940.ghostspec.json": (
         "b84bcdc1a63dccbeccb83ea63b88e84113e737644e6275dc0622aed8c01327b6",
-        "9c37ecdee1d7326f8c11fc5e07d9fdcf402631f84c4480005de9bd513604e9d8",
+        "1d84e360b2458e17de46b1c28a88936ebde3c2c75d182fd99af217a60705b975",
     ),
     "browser-auth-token-service.ghostspec.json": (
         "faf8cb51b9c2523af4782f9e4a34c669bb2af68638037ceae4ee9769761b2812",
-        "746b3a70fd32dfc5987409072e0f10d0773fc872c7ad14c5f5a4ac8503e2c2cb",
+        "0cbaf7faf3079ca7053201f53760511cecd59a8871dfe269770b0e1627235c76",
     ),
     "stateful-review-api.ghostspec.json": (
         "268021263cf636ce668c3a9db6c006599406446328aa7c6b958bd0c6cc1d8e22",
-        "42cecd8c37804cf7e834460eaf5e72c904a19109b6f53d100a646450b12d31a4",
+        "c9a7c50e9a2235eb75c1730af740d55e531d64825d2ccf9bf8131e28d7ff4526",
     ),
 }
 
@@ -75,7 +75,7 @@ class TestCharacterizationBaseline(unittest.TestCase):
         self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; More", rendered)
         self.assertIn("None declared", rendered)
         self.assertIn("None (stdlib)", rendered)
-        self.assertIn("/ 50,000 bytes (50 KB) limit", rendered)
+        self.assertIn("50,000 bytes (50 KB) minified / 65,536 bytes (64 KiB) raw limit", rendered)
 
     def test_fs_short_writes_and_post_create_failure_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -519,6 +519,8 @@ class TestCharacterizationBaseline(unittest.TestCase):
             "share/ghostspec/schemas": [
                 "schemas/ghostspec-v0.1.schema.json",
                 "schemas/ghostspec-v0.2.schema.json",
+                "schemas/trace.v1.schema.json",
+                "schemas/verify-receipt.v1.schema.json",
                 "schemas/SPEC.md",
             ],
             "share/ghostspec/skills/ghostspec-adopt": ["skills/ghostspec-adopt/SKILL.md"],

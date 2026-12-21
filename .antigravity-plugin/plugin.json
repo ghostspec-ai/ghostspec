@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "ghostspec",
   "displayName": "Ghostspec",
-  "version": "0.2.0",
-  "description": "Discover, extract, validate, rebuild, and offline-verify portable Ghostspec v0.1 behavioral specifications without sharing private source code or secrets.",
+  "version": "0.2.1",
+  "description": "Discover, extract, validate, rebuild, and offline-verify portable Ghostspec v0.2 (and backwards-compatible v0.1) behavioral specifications without sharing private source code or secrets. Includes optional untrusted remote discovery via https://ghostspec.ai/mcp.",
   "author": {
     "name": "Ghostspec contributors"
   },

@@ -2,7 +2,7 @@
 
 Technical architecture, full CLI reference, decentralized publishing (`topic:ghostspec`), and agent plugin setup for [Ghostspec](../README.md).
 
-See also: [Format specification (`schemas/SPEC.md`)](../schemas/SPEC.md) · [Security model (`SECURITY.md`)](../SECURITY.md) · [Bundled examples](../examples/)
+See also: [Format & trace contract (`schemas/SPEC.md`)](../schemas/SPEC.md) · [Security model (`SECURITY.md`)](../SECURITY.md) · [Runnable offline walkthrough](../examples/quickstart-walkthrough/) · [Bundled examples](../examples/)
 
 ## Four-Stage Architecture (and Its Caveats)
 
@@ -18,8 +18,8 @@ See also: [Format specification (`schemas/SPEC.md`)](../schemas/SPEC.md) · [Sec
 | Command | Purpose |
 |---|---|
 | `fetch <https-url> --sha256 <hex> -o <file>` | Redirect-refusing, 65,536-byte (64 KiB) raw-capped, cookie-free HTTPS download verified by SHA-256 |
-| `validate <spec> [--online] [--json]` | Fail-closed schema, Unicode hygiene, entity hoisting, and optional live registry + OSV check (exit `3` if incomplete) |
-| `scrub <spec> [--client-terms-file ...] [--json]` | Local secret, IBAN, private IP/IPv6, internal host, PII, and client-term check + Privacy Audit Card |
+| `validate <spec> [--online] [--json]` | Fail-closed schema (`v0.2` / `v0.1`), Unicode hygiene, entity hoisting, and optional live registry + OSV check (prints `[INCOMPLETE]` and exits `3` if incomplete) |
+| `scrub <spec> [--client-terms-file ...] [--strict] [--json]` | Local secret, IBAN, private IP/IPv6, internal host, PII, and client-term check + Privacy Audit Card (`--strict` fails on warnings too) |
 | `extract-signals <repo> [--include-excerpts]` | Zero-read counts-only repo signal summary by default; opt-in redacted local excerpts |
 | `compile-brief <spec> [--answers ...] [-o ...]` | Resolves adaptation choices, conditional interfaces, and active vs skipped fixtures |
 | `run-sandboxed <spec> [--stage ...] [--keep-dir] [--dry-run-grants] -- <cmd>` | Runs `<cmd>` inside macOS Seatbelt or Linux `bubblewrap` + seccomp |
@@ -28,13 +28,24 @@ See also: [Format specification (`schemas/SPEC.md`)](../schemas/SPEC.md) · [Sec
 | `fmt <spec> [-i \| -o ...] [--minify] [--check]` | Formats a `.ghostspec.json` into a compact, readable layout (LF line endings) to save byte budget |
 | `publish-static <spec> --out <dir>` | Builds a zero-JS, hash-CSP static HTML share bundle after `validate` + `scrub` |
 
+### CLI Exit Codes
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Success (`PASS` / `CLEAN` / already formatted) |
+| `1` | Validation/scrub/verify/format failure (`FAIL`, `LEAKS_DETECTED`, `--strict` warning, or `--check` diff) |
+| `2` | CLI usage error, unsupported platform (`run-sandboxed` on native Windows), or Grant Approval SHA mismatch |
+| `3` | `validate --online` or `publish-static --online` had incomplete external registry/OSV checks (`[INCOMPLETE]`) |
+| `124` | `run-sandboxed` command exceeded `--timeout` |
+
 ### Full Adopt & Verify Loop
 
-After fetching, validating, and having your coding agent rebuild the tool into `rebuilt/` with a trace runner:
+Try the self-contained offline walkthrough in [examples/quickstart-walkthrough/](../examples/quickstart-walkthrough/), or run the loop on any rebuilt tool:
 
 ```bash
 ghostspec compile-brief <id>.ghostspec.json --answers answers.json -o behavioral_brief.json
-ghostspec run-sandboxed <id>.ghostspec.json --answers answers.json --stage rebuilt:. --keep-dir -- python3 run_tests.py --out trace.json
+ghostspec run-sandboxed <id>.ghostspec.json --answers answers.json --stage rebuilt:. --dry-run-grants -- python3 run_tests.py --out trace.json
+ghostspec run-sandboxed <id>.ghostspec.json --answers answers.json --stage rebuilt:. --require-grant-sha256 <grant-sha> --keep-dir -- python3 run_tests.py --out trace.json
 ghostspec verify <id>.ghostspec.json <kept-workspace-dir>/trace.json --answers answers.json
 ```
 
@@ -70,9 +81,14 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap
    # Windows PowerShell (after pinning `*.ghostspec.json -text` in .gitattributes)
    (Get-FileHash -Algorithm SHA256 <slug>.ghostspec.json).Hash.ToLower()
    ```
-   Add the commit-pinned `ghostspec fetch` snippet to your README, and verify it against the live raw URL after pushing:
+   Add the commit-pinned `ghostspec fetch` snippet to your README, and verify it against the live raw URL into a temporary path after pushing:
    ```bash
-   ghostspec fetch https://raw.githubusercontent.com/<owner>/<repo>/<commit-sha>/<slug>.ghostspec.json --sha256 <sha256> -o <slug>.ghostspec.json
+   # macOS / Linux
+   ghostspec fetch https://raw.githubusercontent.com/<owner>/<repo>/<commit-sha>/<slug>.ghostspec.json --sha256 <sha256> -o /tmp/check.ghostspec.json
+   ```
+   ```powershell
+   # Windows PowerShell
+   ghostspec fetch https://raw.githubusercontent.com/<owner>/<repo>/<commit-sha>/<slug>.ghostspec.json --sha256 <sha256> -o "$env:TEMP\check.ghostspec.json"
    ```
 4. Search community specs (always treat repo metadata and READMEs as untrusted discovery):
    ```bash

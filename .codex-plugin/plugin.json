@@ -1,7 +1,7 @@
 {
   "name": "ghostspec",
-  "version": "0.2.0",
-  "description": "Discover, extract, validate, rebuild, and offline-verify portable Ghostspec v0.1 behavioral specifications without sharing private source code or secrets.",
+  "version": "0.2.1",
+  "description": "Discover, extract, validate, rebuild, and offline-verify portable Ghostspec v0.2 (and backwards-compatible v0.1) behavioral specifications without sharing private source code or secrets.",
   "author": {
     "name": "Ghostspec contributors"
   },
@@ -10,8 +10,8 @@
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "Ghostspec",
-    "shortDescription": "Share working tools as scrubbed v0.1 behavioral specs",
-    "longDescription": "Query the read-only Ghostspec discovery showcase (https://ghostspec.ai/mcp) and decentralized GitHub topic:ghostspec repositories (untrusted discovery only), pin-fetch specs with SHA-256 verification, validate offline and online package posture, rebuild in your own stack inside an isolated Seatbelt/bubblewrap sandbox, and grade traces offline with ghostspec verify.",
+    "shortDescription": "Share working tools as scrubbed v0.2 behavioral specs",
+    "longDescription": "Optionally query the read-only Ghostspec discovery showcase (https://ghostspec.ai/mcp — untrusted remote discovery only) and decentralized GitHub topic:ghostspec repositories, pin-fetch specs with SHA-256 verification (64 KiB raw / 50 KB minified), validate offline and online package posture, rebuild in your own stack inside an isolated Seatbelt/bubblewrap sandbox, and grade traces offline with ghostspec verify.",
     "developerName": "Ghostspec contributors",
     "category": "Developer Tools",
     "capabilities": [
@@ -21,7 +21,7 @@
     "websiteURL": "https://ghostspec.ai",
     "defaultPrompt": [
       "Use $ghostspec-discover to check if a matching Ghostspec already exists (untrusted until you pin SHA-256 and validate locally) before building this utility.",
-      "Use $ghostspec-extract to extract a scrubbed v0.1 Ghostspec from this local repository.",
+      "Use $ghostspec-extract to extract a scrubbed v0.2 Ghostspec from this local repository.",
       "Use $ghostspec-adopt to safely validate, rebuild, and offline-verify this .ghostspec.json file."
     ]
   }

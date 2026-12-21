@@ -55,7 +55,7 @@ class TestGhostspecV01(unittest.TestCase):
             out_dir = Path(td) / "dist"
             pub = run_cli("publish-static", str(EXAMPLE_V01), "--out", str(out_dir))
             self.assertEqual(pub.returncode, 0, msg=pub.stderr)
-            md = (out_dir / "SPEC.md").read_text(encoding="utf-8")
+            md = (out_dir / "stateful-review-api.md").read_text(encoding="utf-8")
             self.assertIn("Local Services (Loopback Only)", md)
             self.assertIn("Conditional Interface", md)
             self.assertIn("create_document", md)

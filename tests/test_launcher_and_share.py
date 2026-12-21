@@ -34,7 +34,7 @@ class TestLauncherAndShare(unittest.TestCase):
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             info = json.loads(res.stdout)
             self.assertEqual(len(info["sha256"]), 64)
-            expected_files = ("index.html", "SPEC.md", "SHA256SUMS", "browser-auth-token-service.ghostspec.json")
+            expected_files = ("index.html", "browser-auth-token-service.md", "SHA256SUMS", "browser-auth-token-service.ghostspec.json")
             for fname in expected_files:
                 self.assertTrue((out_dir / fname).exists(), msg=f"Missing {fname}")
 
@@ -65,8 +65,8 @@ class TestLauncherAndShare(unittest.TestCase):
             self.assertNotIn("@import", html_txt.lower())
             self.assertNotIn("style=\"", html_txt)
 
-            # Verify SPEC.md includes manifest packages and env vars
-            md_txt = (out_dir / "SPEC.md").read_text(encoding="utf-8")
+            # Verify <id>.md includes manifest packages and env vars
+            md_txt = (out_dir / "browser-auth-token-service.md").read_text(encoding="utf-8")
             self.assertIn("fastapi", md_txt)
             self.assertIn("API_TOKEN", md_txt)
 

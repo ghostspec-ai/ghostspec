@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import ctypes
 import errno
 import hashlib
@@ -28,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from ._fs import write_all_fd
-from .validator import check_text_hygiene
+from .validator import check_text_hygiene, dumps_json_exact
 
 
 def escape_seatbelt_str(s: str) -> str:
@@ -64,7 +65,37 @@ def protected_home_roots(*, require_account_home: bool = True) -> list[Path]:
     return roots
 
 
-def compile_behavioral_brief(spec: dict[str, Any], answers: dict[str, Any] | None = None) -> dict[str, Any]:
+def _redact_brief_for_sandbox(brief: dict[str, Any]) -> dict[str, Any]:
+    """Strip fixture answer keys (`expected_output`, `expect`, `must_not_happen`) from the sandboxed brief.
+
+    The sandboxed test runner receives fixture IDs, inputs, mocks, and capture bindings (`bind`/`inject`),
+    while answer keys stay outside the workspace so rebuilt tests cannot trivially echo expected outputs.
+    """
+    redacted = copy.deepcopy(brief)
+    redacted["answer_key_redacted"] = True
+    clean_fixtures: list[dict[str, Any]] = []
+    for fix in redacted.get("acceptance_fixtures") or []:
+        f_copy = dict(fix)
+        f_copy.pop("expected_output", None)
+        f_copy.pop("must_not_happen", None)
+        if "steps" in f_copy and isinstance(f_copy["steps"], list):
+            clean_steps: list[dict[str, Any]] = []
+            for st in f_copy["steps"]:
+                st_copy = dict(st)
+                st_copy.pop("expect", None)
+                clean_steps.append(st_copy)
+            f_copy["steps"] = clean_steps
+        clean_fixtures.append(f_copy)
+    redacted["acceptance_fixtures"] = clean_fixtures
+    return redacted
+
+
+def compile_behavioral_brief(
+    spec: dict[str, Any],
+    answers: dict[str, Any] | None = None,
+    *,
+    spec_sha256: str | None = None,
+) -> dict[str, Any]:
     """Compile validated Ghostspec v0.1 + adopter answers into a behavioral brief.
 
     Resolves conditional v0.1 ui_or_interface variants and applies_when fixture scoping,
@@ -143,6 +174,8 @@ def compile_behavioral_brief(spec: dict[str, Any], answers: dict[str, Any] | Non
             "Do NOT add artificial current-working-directory path jails unless explicitly required by app_runtime_requirements."
         ),
     }
+    if spec_sha256:
+        brief["spec_sha256"] = spec_sha256
     if "local_services" in spec["manifest"]:
         brief["local_services"] = spec["manifest"]["local_services"]
     return brief
@@ -251,11 +284,22 @@ _PEM_B64_LINE_RE = re.compile(r"^[A-Za-z0-9+/]{1,76}={0,2}$", re.ASCII)
 _FORBIDDEN_PEM_COMMENT_MARKERS = ("-----", "private key", "openssh", "pgp ", "encrypted", "ec parameters", "dsa parameters")
 
 
+_SENSITIVE_STAGE_EXACT = frozenset({
+    ".mcp.json",
+    "settings.local.json",
+    "id_rsa",
+    "id_ed25519",
+    ".netrc",
+    "credentials.json",
+    "secrets.env",
+})
+
+
 def _is_sensitive_stage_basename(name: str) -> bool:
     low = name.lower()
     if low == ".env" or (low.startswith(".env.") and low != ".env.example"):
         return True
-    return low.endswith((".pem", ".key", ".p12")) or low in {".mcp.json", "settings.local.json"}
+    return low.endswith((".pem", ".key", ".p12", ".pfx")) or low in _SENSITIVE_STAGE_EXACT
 
 
 def _read_der_tlv(buf: bytes, offset: int) -> tuple[int, int, int]:
@@ -456,13 +500,34 @@ def _check_stage_deadline(budget: dict[str, Any]) -> None:
         raise ValueError(f"Staging exceeded {MAX_STAGE_SECONDS:.0f}s time budget.")
 
 
-def _copy_fd_to_file(src_fd: int, dst_dir_fd: int, dst_name: str, mode: int, budget: dict[str, Any]) -> None:
+def _hash_fd_bounded(src_fd: int, dst_name: str, budget: dict[str, Any]) -> str:
+    """Compute SHA-256 of an already-opened descriptor-pinned file while charging staging byte/time budgets."""
+    h = hashlib.sha256()
+    file_bytes = 0
+    while True:
+        _check_stage_deadline(budget)
+        chunk = os.read(src_fd, 65_536)
+        if not chunk:
+            break
+        file_bytes += len(chunk)
+        budget["bytes"] += len(chunk)
+        if file_bytes > MAX_STAGE_FILE_BYTES:
+            raise ValueError(f"Staged file {dst_name!r} grew beyond {MAX_STAGE_FILE_BYTES} bytes during read")
+        if budget["bytes"] > MAX_STAGE_TOTAL_BYTES:
+            raise ValueError(f"Aggregate staged bytes exceed {MAX_STAGE_TOTAL_BYTES} bytes limit")
+        h.update(chunk)
+    _check_stage_deadline(budget)
+    return h.hexdigest()
+
+
+def _copy_fd_to_file(src_fd: int, dst_dir_fd: int, dst_name: str, mode: int, budget: dict[str, Any]) -> str:
     dst_fd = os.open(
         dst_name,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
         0o700 if (mode & 0o111) else 0o600,
         dir_fd=dst_dir_fd,
     )
+    h = hashlib.sha256()
     try:
         file_bytes = 0
         while True:
@@ -476,10 +541,12 @@ def _copy_fd_to_file(src_fd: int, dst_dir_fd: int, dst_name: str, mode: int, bud
                 raise ValueError(f"Staged file {dst_name!r} grew beyond {MAX_STAGE_FILE_BYTES} bytes during copy")
             if budget["bytes"] > MAX_STAGE_TOTAL_BYTES:
                 raise ValueError(f"Aggregate staged bytes exceed {MAX_STAGE_TOTAL_BYTES} bytes limit")
+            h.update(chunk)
             write_all_fd(dst_fd, chunk)
         _check_stage_deadline(budget)
     finally:
         os.close(dst_fd)
+    return h.hexdigest()
 
 
 def _record_stage_dir(dest_path: str, budget: dict[str, Any], seen_files: set[str], seen_dirs: dict[str, str]) -> None:
@@ -584,13 +651,20 @@ def _walk_stage_dir_fd(
             else:
                 _record_stage_file(dest_path, budget, seen_files, seen_dirs)
                 if dst_dir_fd is None:
-                    budget["bytes"] += len(validated_bytes) if validated_bytes is not None else st.st_size
-                    if budget["bytes"] > MAX_STAGE_TOTAL_BYTES:
-                        raise ValueError(f"Aggregate staged bytes exceed {MAX_STAGE_TOTAL_BYTES} bytes limit")
+                    if validated_bytes is not None:
+                        budget["bytes"] += len(validated_bytes)
+                        if budget["bytes"] > MAX_STAGE_TOTAL_BYTES:
+                            raise ValueError(f"Aggregate staged bytes exceed {MAX_STAGE_TOTAL_BYTES} bytes limit")
+                        digest = hashlib.sha256(validated_bytes).hexdigest()
+                    else:
+                        digest = _hash_fd_bounded(child_fd, entry, budget)
                 elif validated_bytes is not None:
                     _write_validated_bytes_to_file(validated_bytes, dst_dir_fd, entry, budget)
+                    digest = hashlib.sha256(validated_bytes).hexdigest()
                 else:
-                    _copy_fd_to_file(child_fd, dst_dir_fd, entry, st.st_mode, budget)
+                    digest = _copy_fd_to_file(child_fd, dst_dir_fd, entry, st.st_mode, budget)
+                if "digests" in budget:
+                    budget["digests"][dest_path] = digest
         finally:
             os.close(child_fd)
 
@@ -614,10 +688,21 @@ def _ensure_rel_dir_fd(root_fd: int, rel_dir: Path) -> int:
         raise
 
 
-def _validate_and_optionally_stage(stage_specs: list[str], ws: Path | None) -> list[str]:
+def _validate_and_optionally_stage(
+    stage_specs: list[str],
+    ws: Path | None,
+    *,
+    out_digests: dict[str, str] | None = None,
+) -> list[str]:
     """Single shared validation + descriptor-pinned copy path for BOTH --dry-run-grants and execution."""
     summary: list[str] = []
-    budget: dict[str, Any] = {"files": 0, "dirs": 0, "bytes": 0, "deadline": time.monotonic() + MAX_STAGE_SECONDS}
+    budget: dict[str, Any] = {
+        "files": 0,
+        "dirs": 0,
+        "bytes": 0,
+        "deadline": time.monotonic() + MAX_STAGE_SECONDS,
+        "digests": out_digests if out_digests is not None else {},
+    }
     seen_files: set[str] = {"behavioral_brief.json"}
     seen_dirs: dict[str, str] = {}
     ws_fd = os.open(str(ws.resolve()), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW) if ws is not None else None
@@ -654,18 +739,24 @@ def _validate_and_optionally_stage(stage_specs: list[str], ws: Path | None) -> l
                     dest_path = "/".join(rel_dest.parts)
                     _record_stage_file(dest_path, budget, seen_files, seen_dirs)
                     if ws_fd is None:
-                        budget["bytes"] += len(validated_bytes) if validated_bytes is not None else st.st_size
-                        if budget["bytes"] > MAX_STAGE_TOTAL_BYTES:
-                            raise ValueError(f"Aggregate staged bytes exceed {MAX_STAGE_TOTAL_BYTES} bytes limit")
+                        if validated_bytes is not None:
+                            budget["bytes"] += len(validated_bytes)
+                            if budget["bytes"] > MAX_STAGE_TOTAL_BYTES:
+                                raise ValueError(f"Aggregate staged bytes exceed {MAX_STAGE_TOTAL_BYTES} bytes limit")
+                            digest = hashlib.sha256(validated_bytes).hexdigest()
+                        else:
+                            digest = _hash_fd_bounded(src_fd, rel_dest.name, budget)
                     else:
                         parent_fd = _ensure_rel_dir_fd(ws_fd, rel_dest.parent)
                         try:
                             if validated_bytes is not None:
                                 _write_validated_bytes_to_file(validated_bytes, parent_fd, rel_dest.name, budget)
+                                digest = hashlib.sha256(validated_bytes).hexdigest()
                             else:
-                                _copy_fd_to_file(src_fd, parent_fd, rel_dest.name, st.st_mode, budget)
+                                digest = _copy_fd_to_file(src_fd, parent_fd, rel_dest.name, st.st_mode, budget)
                         finally:
                             os.close(parent_fd)
+                    budget["digests"][dest_path] = digest
                     summary.append(f"{os.path.abspath(str(src))} -> workspace/{rel_dest}")
             finally:
                 os.close(src_fd)
@@ -692,7 +783,7 @@ _MACOS_RUNTIME_READ_ROOTS = (
     "/Library/Apple",
     "/Applications/Xcode.app",
     "/opt/homebrew",
-    "/dev",
+    "/usr/local",
     "/private/etc/localtime",
     "/private/etc/hosts",
     "/private/etc/ssl",
@@ -705,6 +796,13 @@ _MACOS_RUNTIME_READ_ROOTS = (
     "/private/var/select",
 )
 
+_MACOS_SAFE_DEV_READ_LITERALS = (
+    "/dev/null",
+    "/dev/zero",
+    "/dev/random",
+    "/dev/urandom",
+)
+
 _MACOS_TRAVERSAL_META_LITERALS = (
     "/",
     "/private",
@@ -715,6 +813,7 @@ _MACOS_TRAVERSAL_META_LITERALS = (
     "/var",
     "/tmp",
     "/private/tmp",
+    "/dev",
     "/Library",
     "/Applications",
     "/opt",
@@ -734,9 +833,16 @@ def generate_seatbelt_profile(
     sc_esc = escape_seatbelt_str(str(sc_resolved))
     lines = [
         "(version 1)",
-        "(allow default)",
-        ";;; Default-deny ALL file reads (blocks $HOME, /tmp, /var/tmp, /var/folders, /Users/Shared, /Volumes, sibling repos)",
-        "(deny file-read*)",
+        ";;; Strict default-deny sandbox: denies clipboard Mach IPC (com.apple.pasteboard), external signals, /dev/ttys*, and all ungranted ops",
+        "(deny default)",
+        ";;; Allow execution & forking strictly inside the inherited sandbox",
+        "(allow process-exec)",
+        "(allow process-fork)",
+        ";;; Allow signaling ONLY self and processes in the same sandbox (external host PIDs denied with EPERM)",
+        "(allow signal (target self))",
+        "(allow signal (target same-sandbox))",
+        ";;; Read-only sysctl required by macOS dyld and language runtimes (sysctl-write remains denied)",
+        "(allow sysctl-read)",
         ";;; macOS dyld/libSystem opens '/' itself during process startup (literal '/' only, never subpath '/')",
         '(allow file-read* (literal "/"))',
         ";;; Allow metadata-only traversal on exact root/symlink components (never directory listing)",
@@ -749,6 +855,10 @@ def generate_seatbelt_profile(
     lines.append(";;; Allow read-only access ONLY to required macOS system and toolchain runtime paths")
     for rt in _MACOS_RUNTIME_READ_ROOTS:
         lines.append(f'(allow file-read* (subpath "{escape_seatbelt_str(rt)}"))')
+    lines.append(";;; Allow read-only access ONLY to safe pseudo-devices (NEVER /dev/tty or /dev/ttys*)")
+    for dev_lit in _MACOS_SAFE_DEV_READ_LITERALS:
+        lines.append(f'(allow file-read* (literal "{dev_lit}"))')
+    lines.append('(allow file-read* (subpath "/dev/fd"))')
     lines.append(";;; Deny Homebrew/local state & config trees (service configs, DBs) and protected home roots")
     for denied_sub in ("/opt/homebrew/etc", "/opt/homebrew/var", "/usr/local/etc", "/usr/local/var"):
         lines.append(f'(deny file-read* (subpath "{denied_sub}"))')
@@ -759,15 +869,11 @@ def generate_seatbelt_profile(
         ";;; Re-allow reading ONLY the freshly allocated standalone workspace and private scratch dir",
         f'(allow file-read* (subpath "{ws_esc}"))',
         f'(allow file-read* (subpath "{sc_esc}"))',
-        ";;; Deny ALL writes except workspace, private scratch, /dev/null, /dev/tty",
-        "(deny file-write*)",
+        ";;; Allow writes ONLY to workspace, private scratch, /dev/null, and /dev/zero (NEVER /dev/tty)",
         f'(allow file-write* (subpath "{ws_esc}"))',
         f'(allow file-write* (subpath "{sc_esc}"))',
         '(allow file-write* (literal "/dev/null"))',
-        '(allow file-write* (literal "/dev/tty"))',
-        ";;; Deny POSIX shared memory IPC and ALL network access (including Unix domain sockets)",
-        "(deny ipc-posix-shm*)",
-        "(deny network*)",
+        '(allow file-write* (literal "/dev/zero"))',
     ])
     if allow_localhost:
         lines.extend([
@@ -1247,6 +1353,76 @@ def _run_supervised_process(
                     pass
 
 
+def _find_macos_sandbox_survivors(root_dir: Path, scratch_dir: Path, *, exclude_pids: set[int]) -> set[int]:
+    """Identify surviving UID-owned processes belonging to this macOS sandbox run (including setsid/double-fork orphans)."""
+    survivors: set[int] = set()
+    uid_str = str(os.geteuid())
+    root_s = str(root_dir.resolve())
+    sc_s = str(scratch_dir.resolve())
+    marker = f"TMPDIR={sc_s}"
+    try:
+        ps = subprocess.run(
+            ["/bin/ps", "-xEww", "-u", uid_str, "-o", "pid=,command="],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        for line in ps.stdout.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].isdigit():
+                pid = int(parts[0])
+                if pid not in exclude_pids and (marker in parts[1] or root_s in parts[1]):
+                    survivors.add(pid)
+    except Exception:
+        pass
+    if Path("/usr/sbin/lsof").exists():
+        try:
+            ls = subprocess.run(
+                ["/usr/sbin/lsof", "-t", "+D", root_s],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            for line in ls.stdout.splitlines():
+                s = line.strip()
+                if s.isdigit():
+                    pid = int(s)
+                    if pid not in exclude_pids:
+                        survivors.add(pid)
+        except Exception:
+            pass
+    return survivors
+
+
+def _reap_macos_sandbox_survivors(root_dir: Path, scratch_dir: Path) -> None:
+    """Terminate any orphaned/double-forked descendants launched inside this macOS Seatbelt run before workspace cleanup."""
+    exclude = {os.getpid(), os.getppid()}
+    for sig, wait_s in ((signal.SIGTERM, 0.25), (signal.SIGKILL, 0.5)):
+        pids = _find_macos_sandbox_survivors(root_dir, scratch_dir, exclude_pids=exclude)
+        if not pids:
+            return
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            alive = False
+            for pid in pids:
+                try:
+                    os.kill(pid, 0)
+                    alive = True
+                    break
+                except (ProcessLookupError, PermissionError):
+                    continue
+            if not alive:
+                break
+            time.sleep(0.02)
+
+
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -1259,12 +1435,15 @@ def compute_grant_approval_sha256(
     allow_localhost: bool,
     allow_isolated_loopback: bool,
     staged_summary: list[str] | None,
+    command: list[str] | None = None,
+    timeout: float | None = None,
+    staged_digests: dict[str, str] | None = None,
 ) -> str:
-    """Compute a deterministic SHA-256 binding preview approval to the exact spec, choices, backend, network mode, and staged list."""
+    """Compute a deterministic SHA-256 binding preview approval to spec, choices, backend, network, command, timeout, and staged file digests."""
     effective_spec_sha = spec_sha256 or hashlib.sha256(
-        json.dumps(spec, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        dumps_json_exact(spec, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     ).hexdigest()
-    payload = {
+    payload: dict[str, Any] = {
         "spec_sha256": effective_spec_sha,
         "spec_id": brief["spec_id"],
         "schema_version": spec["schema_version"],
@@ -1273,8 +1452,11 @@ def compute_grant_approval_sha256(
         "allow_localhost": bool(allow_localhost),
         "allow_isolated_loopback": bool(allow_isolated_loopback),
         "staged": list(staged_summary or []),
+        "staged_digests": sorted([k, v] for k, v in (staged_digests or {}).items()),
+        "command": list(command or []),
+        "timeout": None if timeout is None else float(timeout),
     }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    raw = dumps_json_exact(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -1292,6 +1474,8 @@ def format_effective_grants(
     backend: str = "macos_seatbelt",
     allow_isolated_loopback: bool = False,
     grant_sha256: str | None = None,
+    command: list[str] | None = None,
+    timeout: float | None = None,
 ) -> str:
     app_req = spec["manifest"]["app_runtime_requirements"]
     if backend == "linux_bwrap":
@@ -1305,8 +1489,8 @@ def format_effective_grants(
         ws_str = "/workspace (host: " + str(workspace.resolve()) + ")" if workspace else "/workspace (<allocated fresh 0700 per run>)"
         sc_str = "/scratch (host: " + str(scratch.resolve()) + ")" if scratch else "/scratch (<allocated fresh 0700 per run>)"
     else:
-        backend_label = "macOS Seatbelt (/usr/bin/sandbox-exec)"
-        non_home_desc = "Default-deny file reads; explicit system/runtime paths + workspace/scratch only (host $HOME, /tmp, /var/tmp, /Users/Shared, /Volumes DENIED)"
+        backend_label = "macOS Seatbelt (/usr/bin/sandbox-exec, deny-default)"
+        non_home_desc = "Strict (deny default); explicit system/runtime paths + workspace/scratch only (clipboard Mach IPC, external signals, /dev/ttys*, host $HOME, /tmp, /Users/Shared, /Volumes DENIED)"
         net_desc = (
             "DIRECT EXTERNAL OUTBOUND DENIED (host loopback services reachable via --allow-localhost)"
             if allow_localhost
@@ -1332,6 +1516,8 @@ def format_effective_grants(
         f"Non-Home Reads:    {non_home_desc}",
         f"Build Network:     {net_desc}",
         f"Build Env Keys:    {sorted(clean_env.keys())} (all other host env vars stripped)",
+        f"Command:           {json.dumps(list(command or []), allow_nan=False)}",
+        f"Timeout:           {f'{timeout:g}s' if timeout is not None else '(default)'}",
         f"Resolved Choices:  {json.dumps(brief['resolved_adaptation_choices'], allow_nan=False)}",
     ]
     if grant_sha256:
@@ -1453,6 +1639,9 @@ def _check_grant_approval(
     staged_summary: list[str],
     req_grant_norm: str | None,
     after_staging: bool = False,
+    command: list[str] | None = None,
+    timeout: float | None = None,
+    staged_digests: dict[str, str] | None = None,
 ) -> str | None:
     grant_sha = compute_grant_approval_sha256(
         spec,
@@ -1462,13 +1651,16 @@ def _check_grant_approval(
         allow_localhost=allow_localhost,
         allow_isolated_loopback=allow_isolated_loopback,
         staged_summary=staged_summary,
+        command=command,
+        timeout=timeout,
+        staged_digests=staged_digests,
     )
     if req_grant_norm is not None and not hmac.compare_digest(grant_sha, req_grant_norm):
         msg = (
             f"Error: Grant Approval SHA mismatch after staging (expected {req_grant_norm}, computed {grant_sha})."
             if after_staging
             else f"Error: Grant Approval SHA mismatch (expected {req_grant_norm}, computed {grant_sha}). "
-                 "Spec, choices, network mode, or --stage inputs changed after approval."
+                 "Spec, choices, network mode, command, timeout, or --stage inputs changed after approval."
         )
         print(msg, file=sys.stderr)
         return None
@@ -1505,16 +1697,18 @@ def run_sandboxed(
         return 2
     backend, bwrap_bin = resolved
 
-    brief = compile_behavioral_brief(spec, answers)
+    brief = compile_behavioral_brief(spec, answers, spec_sha256=spec_sha256)
     home_roots = protected_home_roots(require_account_home=True)
     stage_specs = list(stage or [])
 
     if dry_run_grants:
-        preview_staged = _validate_and_optionally_stage(stage_specs, None) if stage_specs else []
+        preview_digests: dict[str, str] = {}
+        preview_staged = _validate_and_optionally_stage(stage_specs, None, out_digests=preview_digests) if stage_specs else []
         grant_sha = _check_grant_approval(
             spec, brief, spec_sha256=spec_sha256, backend=backend,
             allow_localhost=allow_localhost, allow_isolated_loopback=allow_isolated_loopback,
             staged_summary=preview_staged, req_grant_norm=req_grant_norm,
+            command=command, timeout=timeout, staged_digests=preview_digests,
         )
         if grant_sha is None:
             return 2
@@ -1523,6 +1717,7 @@ def run_sandboxed(
                 spec, brief, None, None, home_roots, _default_sandbox_env(backend, "<scratch>"),
                 allow_localhost, staged_summary=preview_staged, dry_run=True,
                 backend=backend, allow_isolated_loopback=allow_isolated_loopback, grant_sha256=grant_sha,
+                command=command, timeout=timeout,
             ),
             file=sys.stdout,
             end="",
@@ -1531,15 +1726,18 @@ def run_sandboxed(
 
     if req_grant_norm is not None:
         # Fail closed BEFORE allocating workspace or copying staged files if approval digest drifted
-        pre_staged = _validate_and_optionally_stage(stage_specs, None) if stage_specs else []
+        pre_digests: dict[str, str] = {}
+        pre_staged = _validate_and_optionally_stage(stage_specs, None, out_digests=pre_digests) if stage_specs else []
         if _check_grant_approval(
             spec, brief, spec_sha256=spec_sha256, backend=backend,
             allow_localhost=allow_localhost, allow_isolated_loopback=allow_isolated_loopback,
             staged_summary=pre_staged, req_grant_norm=req_grant_norm,
+            command=command, timeout=timeout, staged_digests=pre_digests,
         ) is None:
             return 2
 
     root_dir = Path(tempfile.mkdtemp(prefix=f"ghostspec-run-{spec['id']}-"))
+    sc: Path | None = None
     try:
         os.chmod(root_dir, 0o700)
         ws = root_dir / "workspace"
@@ -1548,16 +1746,19 @@ def run_sandboxed(
         sc.mkdir(mode=0o700)
 
         # Stage caller inputs FIRST via pinned O_NOFOLLOW fds, then create behavioral_brief.json with O_CREAT|O_EXCL
-        staged_summary = _validate_and_optionally_stage(stage_specs, ws) if stage_specs else []
+        staged_digests: dict[str, str] = {}
+        staged_summary = _validate_and_optionally_stage(stage_specs, ws, out_digests=staged_digests) if stage_specs else []
         grant_sha = _check_grant_approval(
             spec, brief, spec_sha256=spec_sha256, backend=backend,
             allow_localhost=allow_localhost, allow_isolated_loopback=allow_isolated_loopback,
             staged_summary=staged_summary, req_grant_norm=req_grant_norm, after_staging=True,
+            command=command, timeout=timeout, staged_digests=staged_digests,
         )
         if grant_sha is None:
             return 2
 
-        brief_bytes = (json.dumps(brief, indent=2, allow_nan=False) + "\n").encode("utf-8")
+        sandbox_brief = _redact_brief_for_sandbox(brief)
+        brief_bytes = (dumps_json_exact(sandbox_brief, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         try:
             brief_fd = os.open(str(ws / "behavioral_brief.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         except FileExistsError as exc:
@@ -1575,6 +1776,7 @@ def run_sandboxed(
                 format_effective_grants(
                     spec, brief, ws, sc, home_roots, clean_env, allow_localhost,
                     staged_summary=staged_summary, dry_run=False, backend=backend, grant_sha256=grant_sha,
+                    command=command, timeout=timeout,
                 ),
                 file=sys.stderr,
                 end="",
@@ -1622,6 +1824,7 @@ def run_sandboxed(
                 spec, brief, ws, sc, home_roots, guest_env_keys, False,
                 staged_summary=staged_summary, dry_run=False,
                 backend=backend, allow_isolated_loopback=allow_isolated_loopback, grant_sha256=grant_sha,
+                command=command, timeout=timeout,
             ),
             file=sys.stderr,
             end="",
@@ -1641,6 +1844,8 @@ def run_sandboxed(
                 pass_fds=(seccomp_fd,),
             )
     finally:
+        if backend == "macos_seatbelt" and sc is not None:
+            _reap_macos_sandbox_survivors(root_dir, sc)
         if keep_dir:
             print(f"[ghostspec] Kept sandbox dir: {root_dir}", file=sys.stderr)
             print(f"[ghostspec] Kept workspace dir: {root_dir / 'workspace'}", file=sys.stderr)

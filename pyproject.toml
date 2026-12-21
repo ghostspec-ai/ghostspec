@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ghostspec"
-version = "0.2.0"
+version = "0.2.1"
 description = "Share what works — portable, fail-closed behavioral specifications for AI rebuilding"
 readme = "README.md"
 license = "MIT"
@@ -44,7 +44,7 @@ where = ["src"]
 ghostspec = ["py.typed"]
 
 [tool.setuptools.data-files]
-"share/ghostspec/schemas" = ["schemas/ghostspec-v0.1.schema.json", "schemas/ghostspec-v0.2.schema.json", "schemas/SPEC.md"]
+"share/ghostspec/schemas" = ["schemas/ghostspec-v0.1.schema.json", "schemas/ghostspec-v0.2.schema.json", "schemas/trace.v1.schema.json", "schemas/verify-receipt.v1.schema.json", "schemas/SPEC.md"]
 "share/ghostspec/skills/ghostspec-adopt" = ["skills/ghostspec-adopt/SKILL.md"]
 "share/ghostspec/skills/ghostspec-discover" = ["skills/ghostspec-discover/SKILL.md"]
 "share/ghostspec/skills/ghostspec-extract" = ["skills/ghostspec-extract/SKILL.md"]

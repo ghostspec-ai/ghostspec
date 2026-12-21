@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from decimal import Decimal, InvalidOperation
 import hashlib
 import ipaddress
 import json
@@ -26,6 +27,8 @@ MAX_SPEC_BYTES = MAX_RAW_SPEC_BYTES
 SUPPORTED_SCHEMA_VERSIONS = frozenset({"0.1", "0.2"})
 MAX_JSON_DEPTH = 32
 MAX_SPEC_JSON_NODES = 20_000
+MAX_SEQUENCE_DATA_ITEMS = 128
+MAX_UNORDERED_JSON_ITEMS = 256
 MAX_VALIDATION_FINDINGS = 200
 MAX_ONLINE_DEADLINE_SECS = 25.0
 MAX_CONSECUTIVE_NEWLINES = 20
@@ -289,8 +292,74 @@ def check_json_budget(obj: Any, max_depth: int = MAX_JSON_DEPTH, max_nodes: int 
                 stack.append((item, depth + 1))
 
 
+def _format_exact_number(val: Decimal | float) -> str:
+    if isinstance(val, Decimal):
+        if not val.is_finite():
+            raise ValueError("Non-finite Decimal value is not JSON compliant.")
+        return str(val)
+    if not math.isfinite(val):
+        raise ValueError("Non-finite float value is not JSON compliant.")
+    return json.dumps(val, allow_nan=False)
+
+
+def dumps_json_exact(
+    obj: Any,
+    *,
+    indent: int | None = None,
+    sort_keys: bool = False,
+    ensure_ascii: bool = False,
+    separators: tuple[str, str] | None = None,
+) -> str:
+    """Serialize JSON preserving exact `Decimal` numbers as unquoted RFC 8259 JSON numeric tokens."""
+    if separators is None:
+        item_sep, key_sep = (",", ": ") if indent is not None else (", ", ": ")
+    else:
+        item_sep, key_sep = separators
+
+    def _enc(val: Any, level: int) -> str:
+        if val is None:
+            return "null"
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        if isinstance(val, int):
+            return str(val)
+        if isinstance(val, (Decimal, float)):
+            return _format_exact_number(val)
+        if isinstance(val, str):
+            return json.dumps(val, ensure_ascii=ensure_ascii, allow_nan=False)
+        if isinstance(val, (list, tuple)):
+            if not val:
+                return "[]"
+            if indent is None:
+                return "[" + item_sep.join(_enc(item, level + 1) for item in val) + "]"
+            pad = " " * (level * indent)
+            cpad = " " * ((level + 1) * indent)
+            body = (item_sep + "\n").join(f"{cpad}{_enc(item, level + 1)}" for item in val)
+            return f"[\n{body}\n{pad}]"
+        if isinstance(val, dict):
+            if not val:
+                return "{}"
+            items = sorted(val.items(), key=lambda kv: kv[0]) if sort_keys else list(val.items())
+            if indent is None:
+                parts = [
+                    f"{json.dumps(str(k), ensure_ascii=ensure_ascii, allow_nan=False)}{key_sep}{_enc(v, level + 1)}"
+                    for k, v in items
+                ]
+                return "{" + item_sep.join(parts) + "}"
+            pad = " " * (level * indent)
+            cpad = " " * ((level + 1) * indent)
+            parts = [
+                f"{cpad}{json.dumps(str(k), ensure_ascii=ensure_ascii, allow_nan=False)}{key_sep}{_enc(v, level + 1)}"
+                for k, v in items
+            ]
+            return "{\n" + (item_sep + "\n").join(parts) + f"\n{pad}}}"
+        raise TypeError(f"Object of type {type(val).__name__} is not JSON serializable")
+
+    return _enc(obj, 0)
+
+
 def load_json_strict(raw_text: str) -> Any:
-    """Parse strict RFC 8259 JSON: reject duplicate keys, NaN, Infinity, -Infinity, and non-finite floats."""
+    """Parse strict RFC 8259 JSON: reject duplicate keys, NaN, Infinity, -Infinity; preserve exact Decimal numbers."""
     def no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for k, v in pairs:
@@ -302,9 +371,12 @@ def load_json_strict(raw_text: str) -> Any:
     def reject_constant(token: str) -> Any:
         raise ValueError(f"Non-standard JSON constant forbidden: {token!r}")
 
-    def parse_finite_float(token: str) -> float:
-        val = float(token)
-        if not math.isfinite(val):
+    def parse_finite_decimal(token: str) -> Decimal:
+        try:
+            val = Decimal(token)
+        except InvalidOperation as exc:
+            raise ValueError(f"Invalid JSON number: {token!r}") from exc
+        if not val.is_finite() or (val != 0 and abs(val.adjusted()) > 308):
             raise ValueError(f"Non-finite JSON number forbidden: {token!r}")
         return val
 
@@ -312,7 +384,7 @@ def load_json_strict(raw_text: str) -> Any:
         raw_text,
         object_pairs_hook=no_dups,
         parse_constant=reject_constant,
-        parse_float=parse_finite_float,
+        parse_float=parse_finite_decimal,
     )
 
 
@@ -498,6 +570,8 @@ def is_valid_scalar(v: Any, *, allow_float: bool = False) -> bool:
         return True
     if is_strict_int(v):
         return -MAX_SAFE_INT <= v <= MAX_SAFE_INT
+    if allow_float and isinstance(v, Decimal):
+        return v.is_finite() and (-MAX_SAFE_INT <= v <= MAX_SAFE_INT)
     if allow_float and isinstance(v, float):
         return math.isfinite(v) and (-MAX_SAFE_INT <= v <= MAX_SAFE_INT)
     if isinstance(v, str):
@@ -506,7 +580,7 @@ def is_valid_scalar(v: Any, *, allow_float: bool = False) -> bool:
 
 
 def validate_data_value(val: Any, path: str, err_fn: Any, *, allow_float: bool = False) -> int:
-    """Validate bounded Data value (depth <=8, <=1024 nodes, ID object keys, safe ints/finite v0.2 floats); return node count."""
+    """Validate bounded Data value (depth <=8, <=1024 nodes, ID object keys, safe ints/finite v0.2 decimals); return node count."""
     count = 0
 
     def walk(v: Any, p: str, depth: int) -> None:
@@ -521,8 +595,8 @@ def validate_data_value(val: Any, path: str, err_fn: Any, *, allow_float: bool =
         if is_valid_scalar(v, allow_float=allow_float):
             return
         if isinstance(v, list):
-            if len(v) > 128:
-                err_fn(p, f"Data array exceeds 128 items (got {len(v)})")
+            if len(v) > MAX_SEQUENCE_DATA_ITEMS:
+                err_fn(p, f"Data array exceeds {MAX_SEQUENCE_DATA_ITEMS} items (got {len(v)})")
                 return
             for idx, item in enumerate(v):
                 walk(item, f"{p}[{idx}]", depth + 1)
@@ -1065,6 +1139,22 @@ def _validate_sequence_fixture(
             err(np, f"Invalid structured negative shape (expected {expected_shapes})")
 
 
+def _check_unordered_json_limits(val: Any, path: str, err_fn: Any) -> None:
+    """Ensure no array in `unordered_json` expected_output exceeds MAX_UNORDERED_JSON_ITEMS (matching verify.py)."""
+    stack: list[tuple[Any, str]] = [(val, path)]
+    while stack:
+        cur, p = stack.pop()
+        if isinstance(cur, list):
+            if len(cur) > MAX_UNORDERED_JSON_ITEMS:
+                err_fn(p, f"unordered_json array exceeds maximum size ({MAX_UNORDERED_JSON_ITEMS}, got {len(cur)})")
+                return
+            for idx, item in enumerate(cur):
+                stack.append((item, f"{p}[{idx}]"))
+        elif isinstance(cur, dict):
+            for k_idx, sub in enumerate(cur.values()):
+                stack.append((sub, f"{p}[key#{k_idx}]"))
+
+
 def _validate_fixtures(
     fixtures: Any,
     mctx: dict[str, Any],
@@ -1151,6 +1241,8 @@ def _validate_fixtures(
                 err(f"{p}.comparison", f"Invalid comparison mode: {fix['comparison']!r}")
             elif fix["comparison"] == "exact_bytes" and not isinstance(fix["expected_output"], str):
                 err(f"{p}.expected_output", "exact_bytes comparison requires expected_output to be a UTF-8 string")
+            elif fix["comparison"] == "unordered_json":
+                _check_unordered_json_limits(fix["expected_output"], f"{p}.expected_output", err)
             if "input_encoding" in fix and not is_str_enum(fix["input_encoding"], {"utf-8", "utf-8-bom"}):
                 err(f"{p}.input_encoding", f"Invalid input_encoding: {fix['input_encoding']!r}")
             if not isinstance(fix["must_not_happen"], list) or not (1 <= len(fix["must_not_happen"]) <= 8) or not all(is_str_len(x, 3, 200) for x in fix["must_not_happen"]):
@@ -1357,7 +1449,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
 
 
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_NO_REDIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
 _TRANSIENT_HTTP_CODES = {429, 502, 503, 504}
@@ -1712,7 +1804,8 @@ def _verify_registry_identity(
         return hooks_verified
 
     if eco == "npm":
-        return _verify_npm_identity(name, canon, encoded, rep, remaining_timeout, rem, now)
+        npm_encoded = urllib.parse.quote(name, safe="@") if name.startswith("@") and "/" in name else encoded
+        return _verify_npm_identity(name, canon, npm_encoded, rep, remaining_timeout, rem, now)
 
     if eco == "pypi":
         reg = _check_authoritative_registry(
@@ -1903,7 +1996,7 @@ def validate_bytes_full(
     if parsed_ok:
         try:
             minified_bytes = len(
-                json.dumps(spec, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                dumps_json_exact(spec, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             )
         except (TypeError, ValueError, UnicodeEncodeError):
             minified_bytes = None

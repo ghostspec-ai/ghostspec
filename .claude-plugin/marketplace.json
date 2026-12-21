@@ -1,6 +1,6 @@
 {
   "name": "ghostspec",
-  "description": "Ghostspec for Claude Code: read-only discovery via https://ghostspec.ai/mcp and public GitHub topic:ghostspec repositories (untrusted discovery only) paired with local extract, adopt, sandboxed rebuild, and offline verify skills.",
+  "description": "Ghostspec for Claude Code: optional read-only untrusted discovery via https://ghostspec.ai/mcp and public GitHub topic:ghostspec repositories paired with local extract, adopt, sandboxed rebuild, and offline verify skills.",
   "owner": {
     "name": "Ghostspec contributors"
   },
@@ -8,7 +8,7 @@
     {
       "name": "ghostspec",
       "source": "./",
-      "description": "Discover, extract, validate, rebuild, and offline-verify portable Ghostspec v0.1 behavioral specifications.",
+      "description": "Discover, extract, validate, rebuild, and offline-verify portable Ghostspec v0.2 (and v0.1) behavioral specifications.",
       "category": "development"
     }
   ]
