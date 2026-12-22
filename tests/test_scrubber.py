@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -13,7 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from ghostspec.scrubber import extract_signals, redact_spans, scrub_file, scrub_text  # noqa: E402
 
 EXAMPLE_MT940 = ROOT / "examples" / "amex-to-mt940.ghostspec.json"
-EXAMPLE_AUTH = ROOT / "examples" / "browser-auth-token-service.ghostspec.json"
+EXAMPLE_API = ROOT / "examples" / "stateful-review-api.ghostspec.json"
 
 
 class TestScrubber(unittest.TestCase):
@@ -38,7 +39,8 @@ class TestScrubber(unittest.TestCase):
             repo = td_p / "repo"
             repo.mkdir()
             (repo / ".env").write_text("API_KEY=AKIAIOSFODNN7EXAMPLE\n", encoding="utf-8")
-            (repo / "README.md").symlink_to(outside)
+            if os.name != "nt":
+                (repo / "README.md").symlink_to(outside)
             (repo / "CLAUDE.md").write_text(
                 "Notes\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\n"
                 "SUPER_SECRET_KEY_BODY_LINE_2\n-----END PRIVATE KEY-----\nAfter\n",
@@ -51,7 +53,7 @@ class TestScrubber(unittest.TestCase):
             sig = extract_signals(repo, include_excerpts=True)
             self.assertNotIn("README.md", sig["agent_docs"])
             self.assertEqual(sig["dependency_names"]["pyproject.toml"], ["playwright", "uvicorn"])
-            self.assertGreaterEqual(sig["skipped_sensitive_or_ignored_count"], 2)
+            self.assertGreaterEqual(sig["skipped_sensitive_or_ignored_count"], 2 if os.name != "nt" else 1)
             doc_text = sig["agent_docs"]["CLAUDE.md"]
             self.assertNotIn("MIIEvQIBADAN", doc_text)
             self.assertNotIn("SUPER_SECRET_KEY_BODY_LINE_2", doc_text)
@@ -60,10 +62,10 @@ class TestScrubber(unittest.TestCase):
 
     def test_scrub_file_catches_non_synthetic_fixture_credentials_and_passes_examples(self) -> None:
         self.assertEqual(scrub_file(str(EXAMPLE_MT940))["status"], "CLEAN")
-        self.assertEqual(scrub_file(str(EXAMPLE_AUTH))["status"], "CLEAN")
+        self.assertEqual(scrub_file(str(EXAMPLE_API))["status"], "CLEAN")
 
         import json
-        spec = json.loads(EXAMPLE_AUTH.read_text(encoding="utf-8"))
+        spec = json.loads(EXAMPLE_MT940.read_text(encoding="utf-8"))
         spec["acceptance_fixtures"][0]["given_input"] = {"password": "RealProdPassword!987"}
         with tempfile.NamedTemporaryFile("w", suffix=".ghostspec.json", delete=False, encoding="utf-8") as tf:
             json.dump(spec, tf)
@@ -95,7 +97,7 @@ class TestScrubber(unittest.TestCase):
         self.assertNotIn("node.ts.net", red)
 
         # synthetic-* fixture prefix accepted & security_invariants SSRF metadata IP allowed
-        spec = json.loads(EXAMPLE_AUTH.read_text(encoding="utf-8"))
+        spec = json.loads(EXAMPLE_MT940.read_text(encoding="utf-8"))
         spec["acceptance_fixtures"][0]["given_input"] = {"webhook_secret": "synthetic-webhook-key-001"}
         spec["security_invariants"].append("Block cloud metadata 169.254.169.254 and 10.0.0.0/8 SSRF targets.")
         with tempfile.NamedTemporaryFile("w", suffix=".ghostspec.json", delete=False, encoding="utf-8") as tf:

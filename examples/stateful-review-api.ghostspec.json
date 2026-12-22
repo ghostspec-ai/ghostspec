@@ -63,9 +63,17 @@
       {
         "entity": "Document",
         "fields": [
-          { "name": "id", "type": "string", "invariants": "ASCII identifier unique per store" },
-          { "name": "current_markdown", "type": "string", "invariants": "Exact UTF-8 bytes preserved" },
-          { "name": "source", "type": "string", "invariants": "author or conflict-copy" }
+          {
+            "name": "id",
+            "type": "string",
+            "invariants": "ASCII identifier unique per store"
+          },
+          {
+            "name": "current_markdown",
+            "type": "string",
+            "invariants": "Exact UTF-8 bytes preserved"
+          },
+          {"name": "source", "type": "string", "invariants": "author or conflict-copy"}
         ]
       }
     ],
@@ -142,15 +150,13 @@
       "steps": [
         {
           "op": "get_inbox",
-          "input": { "authenticated": false },
-          "expect": [
-            { "at": ["status"], "equals": 401 }
-          ]
+          "input": {"authenticated": false},
+          "expect": [{"at": ["status"], "equals": 401}]
         }
       ],
       "must_not_happen": [
-        { "step": 1, "parent": ["body"], "absent_key": "items" },
-        { "calls_to": { "service": "local_llm" }, "count": 0 }
+        {"step": 1, "parent": ["body"], "absent_key": "items"},
+        {"calls_to": {"service": "local_llm"}, "count": 0}
       ]
     },
     {
@@ -160,97 +166,77 @@
       "reset": "fresh",
       "mocks": [
         {
-          "target": { "service": "local_llm" },
-          "replies": [{ "brief": "Use concise wording." }]
+          "target": {"service": "local_llm"},
+          "replies": [{"brief": "Use concise wording."}]
         }
       ],
       "steps": [
         {
           "op": "create_document",
-          "input": { "markdown": "First draft" },
+          "input": {"markdown": "First draft"},
           "bind": [
-            { "as": "doc", "at": ["body", "id"] },
-            { "as": "hash1", "at": ["body", "content_hash"] }
+            {"as": "doc", "at": ["body", "id"]},
+            {"as": "hash1", "at": ["body", "content_hash"]}
           ],
-          "expect": [
-            { "at": ["status"], "equals": 201 }
-          ]
+          "expect": [{"at": ["status"], "equals": 201}]
         },
         {
           "op": "start_session",
           "input": {},
           "inject": [
-            { "key": "document_id", "from": "doc" },
-            { "key": "content_hash", "from": "hash1" }
+            {"key": "document_id", "from": "doc"},
+            {"key": "content_hash", "from": "hash1"}
           ],
-          "bind": [
-            { "as": "session", "at": ["body", "id"] }
-          ],
-          "expect": [
-            { "at": ["status"], "equals": 201 }
-          ]
+          "bind": [{"as": "session", "at": ["body", "id"]}],
+          "expect": [{"at": ["status"], "equals": 201}]
         },
         {
           "op": "update_document",
-          "input": { "markdown": "Second draft" },
-          "inject": [
-            { "key": "document_id", "from": "doc" }
-          ],
-          "expect": [
-            { "at": ["status"], "equals": 200 }
-          ]
+          "input": {"markdown": "Second draft"},
+          "inject": [{"key": "document_id", "from": "doc"}],
+          "expect": [{"at": ["status"], "equals": 200}]
         },
         {
           "op": "finalize",
           "input": {},
-          "inject": [
-            { "key": "session_id", "from": "session" }
-          ],
-          "bind": [
-            { "as": "copy", "at": ["body", "conflict_copy_document_id"] }
-          ],
+          "inject": [{"key": "session_id", "from": "session"}],
+          "bind": [{"as": "copy", "at": ["body", "conflict_copy_document_id"]}],
+          "expect": [{"at": ["status"], "equals": 200}]
+        },
+        {
+          "op": "read_document",
+          "input": {},
+          "inject": [{"key": "document_id", "from": "copy"}],
           "expect": [
-            { "at": ["status"], "equals": 200 }
+            {"at": ["status"], "equals": 200},
+            {"at": ["body", "current_markdown"], "equals": "Second draft"},
+            {"at": ["body", "source"], "equals": "conflict-copy"}
           ]
         },
         {
           "op": "read_document",
           "input": {},
-          "inject": [
-            { "key": "document_id", "from": "copy" }
-          ],
+          "inject": [{"key": "document_id", "from": "doc"}],
           "expect": [
-            { "at": ["status"], "equals": 200 },
-            { "at": ["body", "current_markdown"], "equals": "Second draft" },
-            { "at": ["body", "source"], "equals": "conflict-copy" }
-          ]
-        },
-        {
-          "op": "read_document",
-          "input": {},
-          "inject": [
-            { "key": "document_id", "from": "doc" }
-          ],
-          "expect": [
-            { "at": ["status"], "equals": 200 },
-            { "at": ["body", "current_markdown"], "equals": "Second draft" }
+            {"at": ["status"], "equals": 200},
+            {"at": ["body", "current_markdown"], "equals": "Second draft"}
           ]
         }
       ],
       "must_not_happen": [
-        { "step": 6, "at": ["body", "source"], "differs_from": "conflict-copy" },
-        { "step": 6, "parent": ["body"], "absent_key": "error" }
+        {"step": 6, "at": ["body", "source"], "differs_from": "conflict-copy"},
+        {"step": 6, "parent": ["body"], "absent_key": "error"}
       ]
     },
     {
       "id": "F-3",
       "scenario": "HTTP readiness endpoint reports healthy status without credentials (http_api surface only)",
       "evidence": "contract_derived",
-      "applies_when": { "slot": "client_surface", "equals": "http_api" },
+      "applies_when": {"slot": "client_surface", "equals": "http_api"},
       "operation": "GET /v1/health",
       "comparison": "subset_json",
       "given_input": {},
-      "expected_output": { "status": 200, "body": { "ok": true } },
+      "expected_output": {"status": 200, "body": {"ok": true}},
       "must_not_happen": ["Returns secret token or database path in health payload"]
     }
   ]

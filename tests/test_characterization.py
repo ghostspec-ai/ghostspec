@@ -22,15 +22,11 @@ from ghostspec import _fs, cli, sandbox, scrubber, share, validator, verify
 EXAMPLES = {
     "amex-to-mt940.ghostspec.json": (
         "b84bcdc1a63dccbeccb83ea63b88e84113e737644e6275dc0622aed8c01327b6",
-        "1d84e360b2458e17de46b1c28a88936ebde3c2c75d182fd99af217a60705b975",
-    ),
-    "browser-auth-token-service.ghostspec.json": (
-        "faf8cb51b9c2523af4782f9e4a34c669bb2af68638037ceae4ee9769761b2812",
-        "0cbaf7faf3079ca7053201f53760511cecd59a8871dfe269770b0e1627235c76",
+        "75fa36e8a9f365fb41adaa24c125ee92e2dde98da5a739c21ed6e502c0a77fb3",
     ),
     "stateful-review-api.ghostspec.json": (
         "268021263cf636ce668c3a9db6c006599406446328aa7c6b958bd0c6cc1d8e22",
-        "c9a7c50e9a2235eb75c1730af740d55e531d64825d2ccf9bf8131e28d7ff4526",
+        "020f4a58058e25f82a6852c84673e203422c4174cd49796bb027174ae42e1047",
     ),
 }
 
@@ -333,6 +329,7 @@ class TestCharacterizationBaseline(unittest.TestCase):
                 sig_small = scrubber.extract_signals(repo, include_excerpts=True)
             self.assertTrue(sig_small["totals"]["traversal_truncated"])
 
+    @unittest.skipIf(os.name == "nt", "POSIX sandbox staging checks")
     def test_stage_dry_run_live_copy_parity_and_growth_limit(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -459,20 +456,21 @@ class TestCharacterizationBaseline(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scrubber.extract_signals(repo, max_commits="bad", counts_only=True)  # type: ignore[arg-type]
 
-            # 2. EMFILE on second lstat of a code file sets traversal_truncated=True
-            real_lstat = os.lstat
-            seen_app = {"n": 0}
+            # 2. EMFILE on second lstat of a code file sets traversal_truncated=True (POSIX dir_fd walker)
+            if os.name != "nt":
+                real_lstat = os.lstat
+                seen_app = {"n": 0}
 
-            def _emfile_on_second_app_lstat(path: object, *args: object, **kwargs: object) -> os.stat_result:
-                if path == "app.py":
-                    seen_app["n"] += 1
-                    if seen_app["n"] == 2:
-                        raise OSError(_errno.EMFILE, "Too many open files")
-                return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+                def _emfile_on_second_app_lstat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+                    if path == "app.py":
+                        seen_app["n"] += 1
+                        if seen_app["n"] == 2:
+                            raise OSError(_errno.EMFILE, "Too many open files")
+                    return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
 
-            with mock.patch.object(os, "lstat", side_effect=_emfile_on_second_app_lstat):
-                res_em = scrubber.extract_signals(repo, include_excerpts=True)
-            self.assertTrue(res_em["totals"]["traversal_truncated"])
+                with mock.patch.object(os, "lstat", side_effect=_emfile_on_second_app_lstat):
+                    res_em = scrubber.extract_signals(repo, include_excerpts=True)
+                self.assertTrue(res_em["totals"]["traversal_truncated"])
 
             # 3. Walk-entry limit interrupting .claude/rules enumeration still emits already-enumerated rule
             orig_cls = scrubber._ExtractState

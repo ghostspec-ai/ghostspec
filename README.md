@@ -18,7 +18,7 @@ Browse community specs at **[ghostspec.ai/explore](https://ghostspec.ai/explore)
 - **Rebuild & test in a sandbox** — let your coding agent rebuild the tool for your stack, then run its tests offline inside a macOS or Linux OS sandbox.
 - **Verify against fixtures** — grade the rebuilt tool's observation trace offline against the spec's synthetic fixtures.
 
-*Caveat:* Automated checks catch known patterns (*0 secrets detected*) and grade synthetic fixtures—they cannot catch semantic leaks, guarantee prompt-injection immunity, or certify production security. Read [docs/how-it-works.md](docs/how-it-works.md) for the full technical architecture, CLI reference, and caveats, and [SECURITY.md](SECURITY.md) for the security model.
+*Caveat:* Automated checks catch known patterns (*0 secrets detected*) and grade synthetic fixtures—they cannot catch semantic leaks, guarantee prompt-injection immunity, or certify production security. On macOS, Seatbelt runs same-UID and cannot block `KERN_PROCARGS2` reads of other host processes' environment variables; for untrusted code when host processes hold secrets in env vars, use Linux `bubblewrap` (`--unshare-pid`) or a VM/container. Read [docs/how-it-works.md](docs/how-it-works.md) for the full technical architecture, CLI reference, and caveats, and [SECURITY.md](SECURITY.md) for the security model.
 
 ## Install
 

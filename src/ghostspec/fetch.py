@@ -109,14 +109,15 @@ def _check_resolved_host_public(host: str) -> None:
             ip = ipaddress.ip_address(ip_str)
         except ValueError:
             continue
+        check_ip = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None else ip
         if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-            or (ip.version == 4 and ip in _CGNAT_NET)
+            check_ip.is_private
+            or check_ip.is_loopback
+            or check_ip.is_link_local
+            or check_ip.is_multicast
+            or check_ip.is_reserved
+            or check_ip.is_unspecified
+            or (check_ip.version == 4 and check_ip in _CGNAT_NET)
         ):
             raise ValueError(f"Host {host!r} resolved to non-public IP address {ip_str!r}; refused.")
 

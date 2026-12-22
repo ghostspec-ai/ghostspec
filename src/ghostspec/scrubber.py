@@ -39,31 +39,54 @@ from .validator import (
     read_bounded,
 )
 
-# Redact entire multiline PEM private key blocks (including unterminated blocks!)
+# Redact entire multiline PEM & PGP private key blocks (including unterminated blocks!)
 PEM_PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
+)
+PGP_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN PGP PRIVATE KEY BLOCK-----[\s\S]*?(?:-----END PGP PRIVATE KEY BLOCK-----|$)"
 )
 
 SECRET_PATTERNS = [
     (PEM_PRIVATE_KEY_RE, "PEM Private Key"),
+    (PGP_PRIVATE_KEY_RE, "PGP Private Key"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AWS Access Key ID"),
-    (re.compile(r"(?i)\baws[_-]?secret[_-]?(?:access[_-]?)?key\b['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9/+=]{40}['\"]?"), "AWS Secret Access Key"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])aws[_-]?secret[_-]?(?:access[_-]?)?key(?![A-Za-z0-9])['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9/+=]{40}['\"]?"), "AWS Secret Access Key"),
     (re.compile(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b"), "GitHub token"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"), "GitHub fine-grained PAT"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b"), "GitLab personal access token"),
+    (re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b"), "npm access token"),
     (re.compile(r"\b(sk|rk)_(live|test)_[A-Za-z0-9]{16,}\b"), "Stripe API key"),
     (re.compile(r"\bsk-(proj-|ant-)?[A-Za-z0-9_-]{24,}\b"), "LLM provider API key (sk-...)"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b"), "Slack token"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "Google API key"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,}\b"), "JWT token"),
     (re.compile(r"(?i)\bAuthorization\s*:\s*(?:Bearer|Basic)\s+[A-Za-z0-9_/+=-]{12,}"), "Authorization credential header"),
-    (re.compile(r"https?://[^\s/@:]+:[^\s/@]+@[^\s/]+"), "Credential-bearing URL"),
-    (re.compile(r"(?i)\b(api[_-]?key|secret|token|password|passwd)\b['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9_/+=-]{16,}['\"]?"), "Hardcoded credential assignment"),
+    (
+        re.compile(
+            r"(?i)(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|s?ftp)://[^\s/@:]+:[^\s/@]+@[^\s/]+"
+        ),
+        "Credential-bearing URL",
+    ),
+    (
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9])(?:[a-z0-9_-]{0,24}[_-])?(?:api[_-]?key|secret|token|password|passwd|auth[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|private[_-]?key|webhook[_-]?key)(?![A-Za-z0-9])['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9_/+=-]{16,}['\"]?"
+        ),
+        "Hardcoded credential assignment",
+    ),
+    (
+        re.compile(r"(?i)(?<![A-Za-z0-9])key(?![A-Za-z0-9])['\"]?\s*[:=]\s*['\"]?[0-9a-fA-F]{32,}['\"]?"),
+        "Hardcoded hex key assignment",
+    ),
 ]
 
 IBAN_RE = re.compile(r"\b([A-Z]{2}\d{2}[A-Z0-9]{11,30})\b", re.IGNORECASE)
+SPACED_IBAN_RE = re.compile(r"\b([A-Z]{2}\d{2}(?: [A-Z0-9]{1,4}){3,9})\b", re.IGNORECASE)
 UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
 HIGH_ENTROPY_RE = re.compile(r"(?<![A-Za-z0-9_/+=-])[A-Za-z0-9_/+=-]{24,120}(?![A-Za-z0-9_/+=-])")
 SYNTHETIC_IBAN_PREFIXES = ("NL00BANK", "XX00", "DE00BANK", "GB00BANK")
+_HEX_SECRET_VALUE_RE = re.compile(r"^[0-9a-fA-F]{32,}$")
+_KEY_FIELD_RE = re.compile(r"(?i)(?:^|[_-])key$")
 
 # Explicit delimited synthetic placeholder prefixes allowed in fixture credential fields
 SYNTHETIC_FIXTURE_PREFIXES = (
@@ -97,7 +120,8 @@ def is_private_or_cgnat_ip(ip_str: str) -> bool:
         ip = ipaddress.ip_address(ip_str)
         if _is_documentation_ip(ip_str):
             return False
-        return ip.is_private or ip.is_loopback or ip.is_link_local or (ip.version == 4 and ip in _CGNAT_NET)
+        check_ip = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None else ip
+        return check_ip.is_private or check_ip.is_loopback or check_ip.is_link_local or (check_ip.version == 4 and check_ip in _CGNAT_NET)
     except ValueError:
         return False
 
@@ -187,6 +211,21 @@ def _is_real_iban_candidate(tok: str) -> bool:
     return tok.isupper() or tok.islower() or _iban_mod97_valid(tok)
 
 
+def _extract_spaced_iban_prefix(tok: str) -> str | None:
+    parts = tok.split(" ")
+    for end in range(len(parts), 3, -1):
+        compact = "".join(parts[:end])
+        if not (15 <= len(compact) <= 34):
+            continue
+        if compact.upper().startswith(SYNTHETIC_IBAN_PREFIXES):
+            return None
+        if sum(ch.isdigit() for ch in compact[4:]) < 4:
+            continue
+        if _iban_mod97_valid(compact):
+            return " ".join(parts[:end])
+    return None
+
+
 def _is_high_entropy_token(tok: str) -> bool:
     return (
         any(c.isdigit() for c in tok)
@@ -215,6 +254,9 @@ def scrub_text(
             add("SECRET_LEAK", f"Possible {label} near offset {m.start()}.")
     for m in IBAN_RE.finditer(text):
         if _is_real_iban_candidate(m.group(1)):
+            add("IBAN_LEAK", f"Possible real IBAN near offset {m.start()}.")
+    for m in SPACED_IBAN_RE.finditer(text):
+        if _extract_spaced_iban_prefix(m.group(1)) is not None:
             add("IBAN_LEAK", f"Possible real IBAN near offset {m.start()}.")
     for m in IPV4_RE.finditer(text):
         ip = m.group(0)
@@ -262,7 +304,7 @@ def is_explicit_synthetic_value(val: str) -> bool:
     if matched_prefix is None or len(raw) <= len(matched_prefix):
         return False
     # Reject raw 32+ char hex secret blobs or very high-entropy tokens disguised behind a synthetic prefix
-    if re.search(r"[0-9a-f]{32,}", raw) or shannon_entropy(raw) >= 4.5:
+    if re.search(r"[0-9a-f]{32,}", raw, re.IGNORECASE) or shannon_entropy(raw) >= 4.5:
         return False
     return not any(pat.search(raw) for pat, _ in SECRET_PATTERNS)
 
@@ -280,6 +322,7 @@ def scrub_structured_json(spec: Any, client_terms: list[str] | None = None) -> l
         display_path: str = "$",
         in_sensitive: bool = False,
         in_token_count: bool = False,
+        in_key_field: bool = False,
     ) -> None:
         if isinstance(obj, dict):
             for k_idx, (k, v) in enumerate(obj.items()):
@@ -293,14 +336,16 @@ def scrub_structured_json(spec: Any, client_terms: list[str] | None = None) -> l
                     val_display,
                     in_sensitive or bool(SENSITIVE_KEY_RE.search(k)),
                     key_is_token_count,
+                    bool(_KEY_FIELD_RE.search(k)),
                 )
         elif isinstance(obj, list):
             for i, item in enumerate(obj):
-                walk(item, f"{schema_path}[{i}]", f"{display_path}[{i}]", in_sensitive, False)
+                walk(item, f"{schema_path}[{i}]", f"{display_path}[{i}]", in_sensitive, False, False)
         elif isinstance(obj, str):
-            if in_sensitive and not (in_token_count and _NUMERIC_TOKEN_BUDGET_RE.fullmatch(obj.strip())):
+            stripped = obj.strip()
+            if in_sensitive and not (in_token_count and _NUMERIC_TOKEN_BUDGET_RE.fullmatch(stripped)):
                 in_fix = schema_path.startswith("$.acceptance_fixtures")
-                bad_leaf = (bool(obj.strip()) and not is_explicit_synthetic_value(obj)) if in_fix else (len(obj) >= 8)
+                bad_leaf = (bool(stripped) and not is_explicit_synthetic_value(obj)) if in_fix else (len(obj) >= 8)
                 if bad_leaf:
                     findings.append({
                         "severity": "BLOCK",
@@ -311,6 +356,16 @@ def scrub_structured_json(spec: Any, client_terms: list[str] | None = None) -> l
                             "(use explicit synthetic prefix like example-*, test-*, synthetic-*, mock-*)."
                         ),
                     })
+            elif in_key_field and _HEX_SECRET_VALUE_RE.fullmatch(stripped):
+                findings.append({
+                    "severity": "BLOCK",
+                    "code": "STRUCTURED_SECRET_VALUE",
+                    "path": display_path,
+                    "message": (
+                        f"Key-like field at {display_path} has 32+ hex character value "
+                        "(use explicit synthetic prefix like example-*, test-*, synthetic-*, mock-*)."
+                    ),
+                })
             findings.extend(scrub_text(obj, client_terms, path=display_path, schema_path=schema_path))
 
     walk(spec)
@@ -340,6 +395,20 @@ _FCHDIR_EXEC_SNIPPET = (
 )
 
 
+_GIT_HARDEN_FLAGS = (
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "protocol.ext.allow=never",
+)
+
+
+def _harden_git_argv(argv: list[str]) -> list[str]:
+    """Disable repo-controlled git hooks, fsmonitor daemons, and ext:: transport on every git invocation."""
+    if not argv:
+        return argv
+    return [argv[0], *_GIT_HARDEN_FLAGS, *argv[1:]]
+
+
 def _run_git_bounded(
     argv: list[str],
     env: dict[str, str],
@@ -355,10 +424,11 @@ def _run_git_bounded(
         "stderr": subprocess.DEVNULL,
         "env": env,
     }
-    launch_argv = argv
+    safe_argv = _harden_git_argv(argv)
+    launch_argv = safe_argv
     if root_fd is not None:
         popen_kw["pass_fds"] = (root_fd,)
-        launch_argv = [sys.executable, "-I", "-c", _FCHDIR_EXEC_SNIPPET, str(root_fd), *argv]
+        launch_argv = [sys.executable, "-I", "-c", _FCHDIR_EXEC_SNIPPET, str(root_fd), *safe_argv]
     try:
         proc = subprocess.Popen(launch_argv, **popen_kw)
     except Exception:
@@ -511,6 +581,14 @@ def redact_spans(text: str, client_terms: list[str] | None = None) -> str:
     for pat, label in SECRET_PATTERNS:
         out = pat.sub(f"[REDACTED:{label}]", out)
     out = IBAN_RE.sub(lambda m: "[REDACTED:IBAN]" if _is_real_iban_candidate(m.group(1)) else m.group(1), out)
+    def _redact_spaced_iban(m: re.Match[str]) -> str:
+        full = m.group(1)
+        pref = _extract_spaced_iban_prefix(full)
+        if pref is None:
+            return full
+        return "[REDACTED:IBAN]" + full[len(pref):]
+
+    out = SPACED_IBAN_RE.sub(_redact_spaced_iban, out)
     out = IPV4_RE.sub(lambda m: "[REDACTED:PRIVATE_IP]" if is_private_or_cgnat_ip(m.group(0)) else m.group(0), out)
     out = IPV6_CANDIDATE_RE.sub(lambda m: "[REDACTED:PRIVATE_IPV6]" if _is_private_ipv6_match(m) else m.group(0), out)
     out = ANY_URL_RE.sub(lambda m: "[REDACTED:INTERNAL_URL]" if _internal_url_host(m.group(0)) else m.group(0), out)
@@ -1022,7 +1100,7 @@ def _run_git_bounded_windows(
         val = os.environ.get(key)
         if val:
             win_env[key] = val
-    launch_argv = [str(git_exe), *argv[1:]]
+    launch_argv = _harden_git_argv([str(git_exe), *argv[1:]])
     try:
         proc = subprocess.Popen(
             launch_argv,

@@ -29,7 +29,7 @@ MAX_UNORDERED_LIST_LEN = MAX_UNORDERED_JSON_ITEMS
 MAX_ERRORS_PER_CASE = 32
 CAPTURE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$", re.ASCII)
 ADAPTER_LABEL_RE = re.compile(r"^[A-Za-z0-9._:/ -]{1,80}$", re.ASCII)
-OBSERVED_CALL_KEY_RE = re.compile(r"^(?:domain|service|cli):[A-Za-z0-9._:/-]{1,120}$", re.ASCII)
+OBSERVED_CALL_KEY_RE = re.compile(r"^(?:domain:[A-Za-z0-9._:/-]{1,253}|(?:service|cli):[A-Za-z0-9._:/-]{1,120})$", re.ASCII)
 
 
 def _has_lone_surrogate(s: str) -> bool:
@@ -630,6 +630,8 @@ def verify_trace_file(
             safe_msg = "Invalid trace JSON: duplicate object key forbidden."
         elif "Non-standard JSON constant" in msg or "Non-finite JSON number" in msg:
             safe_msg = "Invalid trace JSON: non-finite number or constant forbidden."
+        elif "exponent out of supported range" in msg:
+            safe_msg = "Invalid trace JSON: number exponent is outside the supported range (-1000..308)."
         else:
             safe_msg = "Invalid trace JSON: syntax or structural violation."
         return fail(safe_msg)
@@ -673,17 +675,18 @@ def verify_trace_file(
     if unknown_case_count:
         return fail(f"Trace contains {unknown_case_count} unrecognized fixture case(s) not declared in spec.")
     for cid, obs in cases.items():
-        if isinstance(obs, dict):
-            if "actual_output" in obs and "steps" in obs:
-                return fail(f"Trace case {cid!r} cannot contain both 'actual_output' and 'steps'.")
-            if "observed_calls" in obs and not isinstance(obs["observed_calls"], dict):
-                return fail(f"Trace case {cid!r} 'observed_calls' must be a JSON object when provided.")
+        if not isinstance(obs, dict):
+            return fail(f"Trace case {cid!r} must be a JSON object.")
+        if "actual_output" in obs and "steps" in obs:
+            return fail(f"Trace case {cid!r} cannot contain both 'actual_output' and 'steps'.")
+        if "observed_calls" in obs and not isinstance(obs["observed_calls"], dict):
+            return fail(f"Trace case {cid!r} 'observed_calls' must be a JSON object when provided.")
 
     results: list[dict[str, Any]] = []
     for fix in brief["acceptance_fixtures"]:
         fid = fix["id"]
         if fid not in cases:
-            results.append({
+            missing_rec: dict[str, Any] = {
                 "id": fid,
                 "kind": "sequence" if "steps" in fix else "single_call",
                 "evidence": fix.get("evidence", "unspecified"),
@@ -691,7 +694,10 @@ def verify_trace_file(
                 "checks_passed": 0,
                 "negatives_checked": 0,
                 "errors": [f"Active fixture {fid!r} missing from trace cases."],
-            })
+            }
+            if "steps" not in fix:
+                missing_rec["prose_negatives_manual"] = len(fix["must_not_happen"])
+            results.append(missing_rec)
             continue
         results.append(
             _grade_sequence(fix, cases[fid], is_v02=is_v02)
@@ -701,7 +707,7 @@ def verify_trace_file(
 
     passed_count = sum(1 for r in results if r["status"] == "PASS")
     failed_count = len(results) - passed_count
-    prose_negatives_manual_total = sum(int(r.get("prose_negatives_manual", 0)) for r in results)
+    prose_negatives_manual_total = sum(len(f["must_not_happen"]) for f in brief["acceptance_fixtures"] if "steps" not in f)
     warnings: list[str] = []
     if not spec_sha256_bound:
         warnings.append("Trace omitted optional 'spec_sha256' digest binding.")

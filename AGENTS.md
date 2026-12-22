@@ -1,6 +1,6 @@
 # AGENTS.md — ghostspec
 
-Zero-dependency MIT Python CLI (`v0.2.1`), canonical `v0.2` and backwards-compatible `v0.1` JSON schemas ([schemas/SPEC.md](schemas/SPEC.md)), offline `verify` grader, Seatbelt/`bwrap` sandbox launcher, static share publisher, Agent Skills ([skills/](skills/)), and plugin manifests.
+Zero-dependency MIT Python CLI (`v0.2.2`), canonical `v0.2` and backwards-compatible `v0.1` JSON schemas ([schemas/SPEC.md](schemas/SPEC.md)), offline `verify` grader, Seatbelt/`bwrap` sandbox launcher, static share publisher, Agent Skills ([skills/](skills/)), and plugin manifests.
 
 ## Commands
 - Tests: `PYTHONPATH=src python3 -m unittest discover -s tests`

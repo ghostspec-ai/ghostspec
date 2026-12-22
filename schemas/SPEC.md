@@ -1,6 +1,6 @@
 # Ghostspec Format & Deterministic Security Contract
 
-**Package:** `ghostspec` `v0.2.1` · **Canonical Schemas:** [ghostspec-v0.2.schema.json](ghostspec-v0.2.schema.json) (`schema_version: "0.2"`, recommended) & [ghostspec-v0.1.schema.json](ghostspec-v0.1.schema.json) (`schema_version: "0.1"`, fully supported for backwards compatibility) · **Trace & Receipt Schemas:** [trace.v1.schema.json](trace.v1.schema.json) · [verify-receipt.v1.schema.json](verify-receipt.v1.schema.json)
+**Package:** `ghostspec` `v0.2.2` · **Canonical Schemas:** [ghostspec-v0.2.schema.json](ghostspec-v0.2.schema.json) (`schema_version: "0.2"`, recommended) & [ghostspec-v0.1.schema.json](ghostspec-v0.1.schema.json) (`schema_version: "0.1"`, fully supported for backwards compatibility) · **Trace & Receipt Schemas:** [trace.v1.schema.json](trace.v1.schema.json) · [verify-receipt.v1.schema.json](verify-receipt.v1.schema.json)
 
 ## Core Invariants
 

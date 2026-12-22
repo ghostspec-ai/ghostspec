@@ -29,7 +29,7 @@ class TestV020Features(unittest.TestCase):
         code = (
             "import sys; sys.modules['pwd'] = None; "
             "from ghostspec import cli, __version__; "
-            "assert __version__ == '0.2.1'; "
+            "assert __version__ == '0.2.2'; "
             "print('OK')"
         )
         env = dict(os.environ)

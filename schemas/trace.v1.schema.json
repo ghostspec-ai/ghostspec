@@ -71,7 +71,7 @@
       "type": "object",
       "propertyNames": {
         "type": "string",
-        "pattern": "^(?:domain|service|cli):[A-Za-z0-9._:/-]{1,120}$"
+        "pattern": "^(?:domain:[A-Za-z0-9._:/-]{1,253}|(?:service|cli):[A-Za-z0-9._:/-]{1,120})$"
       },
       "additionalProperties": { "type": "integer", "minimum": 0 }
     }

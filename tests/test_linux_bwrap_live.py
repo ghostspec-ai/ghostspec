@@ -100,6 +100,7 @@ class TestLinuxBwrapDesignUnit(unittest.TestCase):
         with self.assertRaises(ValueError):
             sandbox.build_linux_seccomp_bpf("riscv32")
 
+    @unittest.skipIf(os.name == "nt", "POSIX symlink layout for Linux bwrap argv builder")
     def test_bwrap_argv_builder_enforces_unshare_clearenv_mounts_and_home_overlap_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

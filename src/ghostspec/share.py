@@ -32,19 +32,27 @@ from .validator import MAX_MINIFIED_SPEC_BYTES, MAX_RAW_SPEC_BYTES, dumps_json_e
 
 _STATIC_BUNDLE_CSS = STATIC_SHARE_CSS + ".gs-scope .gs-list{margin:0;padding-left:1.25rem;display:flex;flex-direction:column;gap:var(--gs-space-2)}"
 _STYLE_CSP_HASH = base64.b64encode(hashlib.sha256(_STATIC_BUNDLE_CSS.encode("utf-8")).digest()).decode("ascii")
-_MD_SCHEME_RE = re.compile(r"(?i)\b(https?|ftp|mailto|file|data|javascript)://")
+_MD_SCHEME_RE = re.compile(r"(?i)(https?|ftp|mailto|file|data|javascript)://")
 _MD_WWW_RE = re.compile(r"(?i)\bwww\.")
+_MD_LEADING_LIST_RE = re.compile(r"^([-+])(?=\s|$)")
+_MD_THEMATIC_DASH_RE = re.compile(r"^(-{3,})$")
+_MD_ORDERED_LIST_RE = re.compile(r"^(\d{1,9})([.)])(?=\s|$)")
 _SHA_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([A-Za-z0-9._-]+)$")
 
 
 def escape_md(s: str) -> str:
-    """Escape untrusted creator text for Markdown context (prevents raw HTML, links, images, GFM autolinks, backticks)."""
+    """Escape untrusted creator text for Markdown context (prevents raw HTML, links, images, GFM autolinks, backticks, and heading/list spoofs)."""
     txt = " ".join(str(s).splitlines()).strip()
     txt = txt.replace("\\", "\\\\")
     for ch in ("<", ">", "[", "]", "`", "*", "_", "@"):
         txt = txt.replace(ch, "\\" + ch)
     txt = _MD_SCHEME_RE.sub(lambda m: f"{m.group(1)}\\://", txt)
     txt = _MD_WWW_RE.sub(lambda m: f"{m.group(0)[:-1]}\\.", txt)
+    if txt.startswith("#"):
+        txt = "\\" + txt
+    txt = _MD_LEADING_LIST_RE.sub(r"\\\1", txt)
+    txt = _MD_THEMATIC_DASH_RE.sub(r"\\\1", txt)
+    txt = _MD_ORDERED_LIST_RE.sub(r"\1\\\2", txt)
     return txt
 
 

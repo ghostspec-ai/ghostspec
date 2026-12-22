@@ -10,7 +10,7 @@ See also: [Format & trace contract (`schemas/SPEC.md`)](../schemas/SPEC.md) · [
 |---|---|---|---|
 | **1. Local Extraction & Scrubbing** (`extract-signals`, `scrub`) | Counts-only local repo scan (zero file reads by default), plus secret/entropy/PII/internal-host pattern checks and a Privacy Audit Card. | Accidental leakage of credentials, private hostnames, IBANs, or client terms before publishing. | Pattern checks report *0 secrets detected*, not semantic leaks or novel secrets—manual review of the JSON is still required. |
 | **2. Hash-Pinned Fetch & Validation** (`fetch`, `validate`) | Redirect-refusing 65,536-byte (64 KiB) raw HTTPS download with SHA-256 verification, strict UTF-8 schema (`v0.2` and backwards-compatible `v0.1`, 50,000-byte minified cap), Unicode hygiene, and optional `--online` checks across 11 registries + OSV. | Byte drift, hidden Unicode/smuggling, unmanifested URLs/packages, and known malware/advisories. | Cannot guarantee prompt-injection immunity or certify third-party repos; discovery is never a trust boundary. |
-| **3. OS Sandboxing** (`compile-brief`, `run-sandboxed`) | Resolves adaptation choices, then runs rebuild tests under macOS Seatbelt or Linux `bubblewrap` + seccomp (`$HOME` denied, stripped env, offline default, descriptor-pinned `--stage`, `--timeout`). | Untrusted build/test runs reading host credentials, sibling repos, or phoning home. | Contains test execution during verification, not code you later run unsandboxed; Linux requires `bwrap`. |
+| **3. OS Sandboxing** (`compile-brief`, `run-sandboxed`) | Resolves adaptation choices, then runs rebuild tests under macOS Seatbelt or Linux `bubblewrap` + seccomp (`$HOME` denied, child env stripped, offline default, descriptor-pinned `--stage`, `--timeout`, ANSI/OSC-52 output sanitization). | Untrusted build/test runs reading `$HOME` files, sibling repos, clipboard Mach IPC, or phoning home. | Contains test execution during verification, not code you later run unsandboxed. On macOS, Seatbelt runs same-UID and cannot block `KERN_PROCARGS2` reads of other same-UID host processes' env vars (use Linux `bubblewrap` with `--unshare-pid` or a VM/container if host env holds secrets); macOS orphan reaping is best-effort for detached Apple platform binaries, and Seatbelt allows read-only `/` listing, `/etc/hosts`, Xcode license plist, Homebrew OpenSSL config, and system/toolchain roots. Linux requires `bwrap`. |
 | **4. Offline Trace Grading** (`verify`) | Deterministically grades adopter observation traces against single-call or bounded multi-step synthetic fixtures without executing spec code. | Silent regressions, skipped checks, or unverified "looks right" rebuilds. | Proves synthetic fixture match only—not production readiness, security certification, or unstated edge cases. |
 
 ## CLI Reference
@@ -32,8 +32,8 @@ See also: [Format & trace contract (`schemas/SPEC.md`)](../schemas/SPEC.md) · [
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Success (`PASS` / `CLEAN` / already formatted) |
-| `1` | Validation/scrub/verify/format failure (`FAIL`, `LEAKS_DETECTED`, `--strict` warning, or `--check` diff) |
+| `0` | Success (`PASS` / `0 SECRETS DETECTED` / already formatted) |
+| `1` | Validation/scrub/verify/format failure (`FAIL`, `LEAKS_DETECTED`, `--strict` `[WARNINGS]`, or `--check` diff) |
 | `2` | CLI usage error, unsupported platform (`run-sandboxed` on native Windows), or Grant Approval SHA mismatch |
 | `3` | `validate --online` or `publish-static --online` had incomplete external registry/OSV checks (`[INCOMPLETE]`) |
 | `124` | `run-sandboxed` command exceeded `--timeout` |

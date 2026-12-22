@@ -16,7 +16,7 @@ from ghostspec.sandbox import compile_behavioral_brief  # noqa: E402
 from ghostspec.validator import extract_all_hosts, validate_file_full, verify_packages_online  # noqa: E402
 
 EXAMPLE_MT940 = ROOT / "examples" / "amex-to-mt940.ghostspec.json"
-EXAMPLE_AUTH = ROOT / "examples" / "browser-auth-token-service.ghostspec.json"
+EXAMPLE_API = ROOT / "examples" / "stateful-review-api.ghostspec.json"
 
 
 def load_example() -> dict:
@@ -35,7 +35,7 @@ class TestValidator(unittest.TestCase):
 
     def test_both_bundled_examples_pass(self) -> None:
         self.assertEqual(validate_file_full(str(EXAMPLE_MT940))["status"], "PASS")
-        self.assertEqual(validate_file_full(str(EXAMPLE_AUTH))["status"], "PASS")
+        self.assertEqual(validate_file_full(str(EXAMPLE_API))["status"], "PASS")
 
     def test_blocks_null_json_and_unhashable_enums(self) -> None:
         self.assertEqual(self._val_bytes(b"null")["status"], "FAIL")
@@ -141,8 +141,8 @@ class TestValidator(unittest.TestCase):
 
     def test_v021_env_manifest_refs_ssrf_prose_bare_hosts_and_exact_schema_paths(self) -> None:
         # 1. env:<VAR_NAME> allowed in manifest_refs when declared; undeclared fails with hint
-        s_env = json.loads(EXAMPLE_AUTH.read_text(encoding="utf-8"))
-        s_env["gotchas"][0]["manifest_refs"].append("env:API_TOKEN")
+        s_env = json.loads(EXAMPLE_API.read_text(encoding="utf-8"))
+        s_env["gotchas"][0]["manifest_refs"] = ["env:REVIEW_API_TOKEN"]
         self.assertEqual(self._val_bytes(json.dumps(s_env).encode())["status"], "PASS")
         s_env["gotchas"][0]["manifest_refs"].append("env:UNDECLARED_VAR")
         r_bad_env = self._val_bytes(json.dumps(s_env).encode())

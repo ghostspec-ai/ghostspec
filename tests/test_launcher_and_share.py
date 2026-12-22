@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE_MT940 = ROOT / "examples" / "amex-to-mt940.ghostspec.json"
-EXAMPLE_AUTH = ROOT / "examples" / "browser-auth-token-service.ghostspec.json"
+EXAMPLE_API = ROOT / "examples" / "stateful-review-api.ghostspec.json"
 
 
 def run_cli(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -30,11 +30,11 @@ class TestLauncherAndShare(unittest.TestCase):
     def test_publish_static_verifies_all_checksums_escapes_md_and_guards_destination(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td) / "dist"
-            res = run_cli("publish-static", str(EXAMPLE_AUTH), "--out", str(out_dir))
+            res = run_cli("publish-static", str(EXAMPLE_API), "--out", str(out_dir))
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             info = json.loads(res.stdout)
             self.assertEqual(len(info["sha256"]), 64)
-            expected_files = ("index.html", "browser-auth-token-service.md", "SHA256SUMS", "browser-auth-token-service.ghostspec.json")
+            expected_files = ("index.html", "stateful-review-api.md", "SHA256SUMS", "stateful-review-api.ghostspec.json")
             for fname in expected_files:
                 self.assertTrue((out_dir / fname).exists(), msg=f"Missing {fname}")
 
@@ -46,10 +46,11 @@ class TestLauncherAndShare(unittest.TestCase):
                 actual = hashlib.sha256((out_dir / fname).read_bytes()).hexdigest()
                 self.assertEqual(digest, actual, msg=f"Checksum mismatch for {fname}")
 
-            # Verify published output directory is 0755 and payload files are 0644
-            self.assertEqual(out_dir.stat().st_mode & 0o777, 0o755)
-            for fname in expected_files:
-                self.assertEqual((out_dir / fname).stat().st_mode & 0o777, 0o644)
+            # Verify published output directory is 0755 and payload files are 0644 on POSIX
+            if os.name != "nt":
+                self.assertEqual(out_dir.stat().st_mode & 0o777, 0o755)
+                for fname in expected_files:
+                    self.assertEqual((out_dir / fname).stat().st_mode & 0o777, 0o644)
             html_txt = (out_dir / "index.html").read_text(encoding="utf-8")
             self.assertIn("run-sandboxed", html_txt)
             # Design system tokens, inline Ghostspec mark SVG, zero JS, strict SHA-256 CSP, zero external asset loads
@@ -66,27 +67,28 @@ class TestLauncherAndShare(unittest.TestCase):
             self.assertNotIn("style=\"", html_txt)
 
             # Verify <id>.md includes manifest packages and env vars
-            md_txt = (out_dir / "browser-auth-token-service.md").read_text(encoding="utf-8")
-            self.assertIn("fastapi", md_txt)
-            self.assertIn("API_TOKEN", md_txt)
+            md_txt = (out_dir / "stateful-review-api.md").read_text(encoding="utf-8")
+            self.assertIn("sqlite3", md_txt)
+            self.assertIn("REVIEW_API_TOKEN", md_txt)
 
             # Second publish into non-empty dir fails without --force
             res2 = run_cli("publish-static", str(EXAMPLE_MT940), "--out", str(out_dir))
             self.assertNotEqual(res2.returncode, 0)
             self.assertIn("non-empty", res2.stderr)
 
-            # With --force it atomically replaces the whole bundle (old JSON removed!)
-            res3 = run_cli("publish-static", str(EXAMPLE_MT940), "--out", str(out_dir), "--force")
-            self.assertEqual(res3.returncode, 0, msg=res3.stderr)
-            self.assertTrue((out_dir / "amex-to-mt940.ghostspec.json").exists())
-            self.assertFalse((out_dir / "browser-auth-token-service.ghostspec.json").exists())
+            if os.name != "nt":
+                # With --force it atomically replaces the whole bundle (old JSON removed!)
+                res3 = run_cli("publish-static", str(EXAMPLE_MT940), "--out", str(out_dir), "--force")
+                self.assertEqual(res3.returncode, 0, msg=res3.stderr)
+                self.assertTrue((out_dir / "amex-to-mt940.ghostspec.json").exists())
+                self.assertFalse((out_dir / "stateful-review-api.ghostspec.json").exists())
 
-            # Symlink destination must be rejected even with --force
-            sym_dest = Path(td) / "sym_dist"
-            sym_dest.symlink_to(out_dir)
-            res4 = run_cli("publish-static", str(EXAMPLE_MT940), "--out", str(sym_dest), "--force")
-            self.assertNotEqual(res4.returncode, 0)
-            self.assertIn("symlink", res4.stderr.lower())
+                # Symlink destination must be rejected even with --force
+                sym_dest = Path(td) / "sym_dist"
+                sym_dest.symlink_to(out_dir)
+                res4 = run_cli("publish-static", str(EXAMPLE_MT940), "--out", str(sym_dest), "--force")
+                self.assertNotEqual(res4.returncode, 0)
+                self.assertIn("symlink", res4.stderr.lower())
 
     def test_cli_handles_io_errors_duplicate_answers_and_dry_run_grants(self) -> None:
         # Missing file returns clean structured JSON error instead of raw traceback
@@ -106,11 +108,12 @@ class TestLauncherAndShare(unittest.TestCase):
         self.assertIn("Duplicate JSON key", res_dup.stderr)
 
         # --dry-run-grants prints proposed grants header to STDOUT (not stderr) without executing
-        res_dry = run_cli("run-sandboxed", str(EXAMPLE_MT940), "--dry-run-grants")
-        self.assertEqual(res_dry.returncode, 0, msg=res_dry.stderr)
-        self.assertIn("PROPOSED BUILD GRANTS (DRY RUN", res_dry.stdout)
-        self.assertIn("<allocated fresh 0700 per run>", res_dry.stdout)
-        self.assertEqual(res_dry.stderr, "")
+        if os.name != "nt":
+            res_dry = run_cli("run-sandboxed", str(EXAMPLE_MT940), "--dry-run-grants")
+            self.assertEqual(res_dry.returncode, 0, msg=res_dry.stderr)
+            self.assertIn("PROPOSED BUILD GRANTS (DRY RUN", res_dry.stdout)
+            self.assertIn("<allocated fresh 0700 per run>", res_dry.stdout)
+            self.assertEqual(res_dry.stderr, "")
 
     @unittest.skipUnless(platform.system() == "Darwin" and Path("/usr/bin/sandbox-exec").exists(), "macOS Seatbelt only")
     def test_live_run_sandboxed_wires_answers_prints_grants_and_blocks_host_secrets_and_net(self) -> None:
@@ -159,9 +162,9 @@ class TestLauncherAndShare(unittest.TestCase):
             self.assertIn("TypeScript (Node)", res.stderr)
             self.assertIn("OFFLINE (zero outbound, zero loopback)", res.stderr)
 
-            # Verify publisher app network=caller_supplied_https STILL runs offline under launcher!
+            # Verify publisher app network=loopback_only STILL runs offline under launcher!
             net_res = run_cli(
-                "run-sandboxed", str(EXAMPLE_AUTH),
+                "run-sandboxed", str(EXAMPLE_API),
                 "--", "/usr/bin/curl", "-sS", "--max-time", "3", "https://example.com",
             )
             self.assertNotEqual(net_res.returncode, 0)
@@ -244,7 +247,7 @@ class TestLauncherAndShare(unittest.TestCase):
                 "  print('LOCALHOST_ONLY_OK')\n"
             )
             res_lo = run_cli(
-                "run-sandboxed", str(EXAMPLE_AUTH),
+                "run-sandboxed", str(EXAMPLE_API),
                 "--allow-localhost",
                 "--", sys.executable, "-c", probe_lo,
             )
@@ -254,7 +257,7 @@ class TestLauncherAndShare(unittest.TestCase):
 
             # 4. Without --allow-localhost, binding localhost is denied
             res_nolo = run_cli(
-                "run-sandboxed", str(EXAMPLE_AUTH),
+                "run-sandboxed", str(EXAMPLE_API),
                 "--", sys.executable, "-c", "import socket; s=socket.socket(); s.bind(('localhost', 0))",
             )
             self.assertNotEqual(res_nolo.returncode, 0)

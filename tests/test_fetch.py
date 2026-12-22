@@ -146,7 +146,8 @@ class TestFetchSpec(unittest.TestCase):
         self.assertEqual(info["sha256"], BODY_SHA)
         self.assertEqual(info["bytes"], len(BODY))
         self.assertEqual(self.out.read_bytes(), BODY)
-        self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), 0o644)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), 0o644)
         req = opener.requests[0]
         self.assertEqual(req.get_method(), "GET")
         self.assertEqual(dict(req.header_items()), {"User-agent": f"ghostspec/{__version__}"})
@@ -222,6 +223,7 @@ class TestFetchSpec(unittest.TestCase):
         fetch_spec(URL, BODY_SHA, self.out, force=True, opener=_FakeOpener())
         self.assertEqual(self.out.read_bytes(), BODY)
 
+    @unittest.skipIf(os.name == "nt", "POSIX symlink creation without elevated privileges")
     def test_symlink_destination_refused_even_with_force(self) -> None:
         target = self.td / "target.txt"
         target.write_bytes(b"keep")

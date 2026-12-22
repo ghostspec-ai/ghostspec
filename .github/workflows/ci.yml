@@ -43,10 +43,8 @@ jobs:
           ex_wt = json.loads(pathlib.Path("examples/quickstart-walkthrough/csv-totals.ghostspec.json").read_text())
           v02.validate(ex_wt)
           ex_mt = json.loads(pathlib.Path("examples/amex-to-mt940.ghostspec.json").read_text())
-          ex_auth = json.loads(pathlib.Path("examples/browser-auth-token-service.ghostspec.json").read_text())
           ex_api = json.loads(pathlib.Path("examples/stateful-review-api.ghostspec.json").read_text())
           v01.validate(ex_mt)
-          v01.validate(ex_auth)
           v01.validate(ex_api)
 
           bad_bytes = copy.deepcopy(ex_mt)
@@ -187,13 +185,13 @@ jobs:
         shell: pwsh
         run: |
           $env:PYTHONPATH = "src"
-          python -m unittest discover -s tests -p "test_validator.py" -v
-          python -m unittest discover -s tests -p "test_v020_features.py" -v
-          python -m unittest discover -s tests -p "test_v021_hardening.py" -v
-          python -m unittest discover -s tests -p "test_security_hardening.py" -v
+          python -m unittest discover -s tests -v
           python -m ghostspec.cli --version
           python -m ghostspec.cli validate examples/amex-to-mt940.ghostspec.json
           python -m ghostspec.cli scrub examples/amex-to-mt940.ghostspec.json
+          python -m ghostspec.cli fmt examples/amex-to-mt940.ghostspec.json --check
+          python -m ghostspec.cli fmt examples/stateful-review-api.ghostspec.json --check
+          python -m ghostspec.cli fmt examples/quickstart-walkthrough/csv-totals.ghostspec.json --check
           python -m ghostspec.cli extract-signals .
           python -m ghostspec.cli extract-signals . --include-excerpts | Out-Null
 

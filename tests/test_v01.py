@@ -433,6 +433,7 @@ class TestGhostspecV01(unittest.TestCase):
             )
             self.assertEqual(res_to.returncode, 124)
 
+    @unittest.skipIf(os.name == "nt", "POSIX sandbox keep-dir path printing")
     def test_keep_dir_prints_sandbox_and_workspace_paths(self) -> None:
         import contextlib
         import io

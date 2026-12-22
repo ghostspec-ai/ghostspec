@@ -161,6 +161,21 @@ def _emit_share_intent_reminder() -> None:
     print(_SHARE_INTENT_REMINDER, file=sys.stderr)
 
 
+def _write_stdout_utf8(text: str) -> None:
+    """Write UTF-8 text to stdout without crashing on non-UTF-8 locales (e.g. Windows CP1252)."""
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(text.encode("utf-8"))
+        buf.flush()
+    else:
+        try:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+        except UnicodeEncodeError:
+            sys.stdout.write(text.encode("ascii", errors="backslashreplace").decode("ascii"))
+            sys.stdout.flush()
+
+
 def cmd_scrub(args: argparse.Namespace) -> int:
     _emit_share_intent_reminder()
     try:
@@ -168,10 +183,19 @@ def cmd_scrub(args: argparse.Namespace) -> int:
     except (ValueError, OSError, UnicodeDecodeError) as exc:
         return _emit_error(exc, as_json=args.json)
     out = scrub_file(Path(args.file), terms)
+    strict_warn_fail = bool(out["status"] == "CLEAN" and getattr(args, "strict", False) and out.get("warn_count", 0) > 0)
+    if strict_warn_fail:
+        out["status"] = "WARNINGS"
     if args.json:
         print(json.dumps(out, indent=2, allow_nan=False))
     else:
-        print(f"[{out['status']}] Privacy Scrub: {out['file']} — {out['block_count']} block(s), {out['warn_count']} warning(s)")
+        if out["status"] == "CLEAN":
+            label = "0 SECRETS DETECTED"
+        elif out["status"] == "WARNINGS":
+            label = "WARNINGS"
+        else:
+            label = out["status"]
+        print(f"[{label}] Privacy Scrub: {out['file']} — {out['block_count']} block(s), {out['warn_count']} warning(s)")
         for f in out["findings"]:
             loc = f" {f['path']}" if f.get("path") else ""
             print(f"  - {f['severity']} [{f['code']}]{loc}: {f['message']}")
@@ -189,8 +213,6 @@ def cmd_scrub(args: argparse.Namespace) -> int:
             print("    - Publish only tools you own or have authority to share (check employer/client IP & NDAs).")
             print("    - Do not clone third-party products in breach of ToS/trademarks/trade secrets; specs do not clear patents.")
     if out["status"] != "CLEAN":
-        return 1
-    if getattr(args, "strict", False) and out.get("warn_count", 0) > 0:
         return 1
     return 0
 
@@ -227,7 +249,7 @@ def cmd_compile_brief(args: argparse.Namespace) -> int:
         if args.output:
             _write_text_no_symlink(Path(args.output), rendered)
         else:
-            print(rendered, end="")
+            _write_stdout_utf8(rendered)
     except (ValueError, OSError) as exc:
         return _emit_error(exc)
     return 0
@@ -307,7 +329,7 @@ def cmd_render(args: argparse.Namespace) -> int:
         if args.output:
             _write_text_no_symlink(Path(args.output), md)
         else:
-            print(md, end="")
+            _write_stdout_utf8(md)
     except (ValueError, OSError) as exc:
         return _emit_error(exc)
     return 0
@@ -331,8 +353,29 @@ def cmd_fmt(args: argparse.Namespace) -> int:
     try:
         formatted = format_spec_json(parsed, minify=args.minify)
         formatted_bytes = formatted.encode("utf-8")
+        min_formatted = formatted if args.minify else format_spec_json(parsed, minify=True)
+        min_bytes = formatted_bytes if args.minify else min_formatted.encode("utf-8")
     except (ValueError, UnicodeEncodeError) as exc:
         return _emit_error(ValueError(f"Could not encode formatted JSON as strict UTF-8: {exc}"))
+
+    min_len = len(min_bytes.rstrip(b"\n"))
+    if len(formatted_bytes) > MAX_RAW_SPEC_BYTES or min_len > MAX_MINIFIED_SPEC_BYTES:
+        if not args.minify and len(min_bytes) <= MAX_RAW_SPEC_BYTES and min_len <= MAX_MINIFIED_SPEC_BYTES:
+            orig_len = len(formatted_bytes)
+            formatted = min_formatted
+            formatted_bytes = min_bytes
+            print(
+                f"[ghostspec] Pretty-printed output ({orig_len} bytes) exceeded {MAX_RAW_SPEC_BYTES}-byte raw limit; "
+                f"falling back to compact minified format ({len(formatted_bytes)} bytes).",
+                file=sys.stderr,
+            )
+        else:
+            return _emit_error(
+                ValueError(
+                    f"Formatted spec exceeds size limits (raw {len(min_bytes)}/{MAX_RAW_SPEC_BYTES} bytes, "
+                    f"minified {min_len}/{MAX_MINIFIED_SPEC_BYTES} bytes); refusing to write."
+                )
+            )
 
     if args.check:
         if raw == formatted_bytes:
@@ -357,7 +400,6 @@ def cmd_fmt(args: argparse.Namespace) -> int:
             write_atomic_file_nofollow(Path(target_str), formatted_bytes, mode=write_mode, force=True, create_parents=True)
         except (ValueError, OSError) as exc:
             return _emit_error(exc)
-        min_len = len(dumps_json_exact(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         budget_note = (
             f"within {MAX_RAW_SPEC_BYTES}-byte raw & {MAX_MINIFIED_SPEC_BYTES}-byte minified limits"
             if len(formatted_bytes) <= MAX_RAW_SPEC_BYTES and min_len <= MAX_MINIFIED_SPEC_BYTES
@@ -368,12 +410,7 @@ def cmd_fmt(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     else:
-        buf = getattr(sys.stdout, "buffer", None)
-        if buf is not None:
-            buf.write(formatted_bytes)
-            buf.flush()
-        else:
-            sys.stdout.write(formatted)
+        _write_stdout_utf8(formatted)
     return 0
 
 
@@ -388,10 +425,15 @@ def cmd_publish_static(args: argparse.Namespace) -> int:
         terms = _load_client_terms(args)
     except (ValueError, OSError, UnicodeDecodeError) as exc:
         return _emit_error(exc)
-    scrub_blocks = [f for f in scrub_structured_json(res["_spec"], terms) if f["severity"] == "BLOCK"]
+    scrub_findings = scrub_structured_json(res["_spec"], terms)
+    scrub_blocks = [f for f in scrub_findings if f["severity"] == "BLOCK"]
+    scrub_warns = [f for f in scrub_findings if f["severity"] != "BLOCK"]
     if scrub_blocks:
         print(f"Refusing to publish spec failing privacy scrub ({len(scrub_blocks)} block(s)).", file=sys.stderr)
         return 1
+    for wf in scrub_warns:
+        loc = f" {wf['path']}" if wf.get("path") else ""
+        print(f"[ghostspec] Scrub warning [{wf['code']}]{loc}: {wf['message']}", file=sys.stderr)
     # Step 3: Optional online package triage AFTER local validation and privacy scrub pass
     if args.online:
         pkg_reports, pkg_findings = verify_packages_online(res["_spec"])

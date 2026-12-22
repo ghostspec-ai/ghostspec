@@ -43,25 +43,61 @@
       {
         "entity": "AmexCsvRow",
         "fields": [
-          { "name": "Datum", "type": "string", "invariants": "MM/DD/YYYY (US date format despite Dutch headers)" },
-          { "name": "Bedrag", "type": "decimal-string", "invariants": "EU decimal with optional dot thousands and comma decimal; positive = debit (spend), negative = credit (payment/refund)" },
-          { "name": "Vermeld op uw rekeningoverzicht als", "type": "string" },
-          { "name": "Aanvullende informatie", "type": "string", "invariants": "colons must be rewritten to periods in MT940 output" },
-          { "name": "Adres", "type": "string", "invariants": "may span multiple lines with escaped double quotes" },
-          { "name": "Postcode", "type": "string" },
-          { "name": "Land", "type": "string" },
-          { "name": "Referentie", "type": "string" }
+          {
+            "name": "Datum",
+            "type": "string",
+            "invariants": "MM/DD/YYYY (US date format despite Dutch headers)"
+          },
+          {
+            "name": "Bedrag",
+            "type": "decimal-string",
+            "invariants": "EU decimal with optional dot thousands and comma decimal; positive = debit (spend), negative = credit (payment/refund)"
+          },
+          {"name": "Vermeld op uw rekeningoverzicht als", "type": "string"},
+          {
+            "name": "Aanvullende informatie",
+            "type": "string",
+            "invariants": "colons must be rewritten to periods in MT940 output"
+          },
+          {
+            "name": "Adres",
+            "type": "string",
+            "invariants": "may span multiple lines with escaped double quotes"
+          },
+          {"name": "Postcode", "type": "string"},
+          {"name": "Land", "type": "string"},
+          {"name": "Referentie", "type": "string"}
         ]
       },
       {
         "entity": "Mt940DailyBlock",
         "fields": [
-          { "name": "header1", "type": "string", "invariants": "{1:F01<BIC8>BXXX0000000000}" },
-          { "name": "header2", "type": "string", "invariants": "{2:I940<BIC8>XXXN}" },
-          { "name": "opening_balance_60F", "type": "string", "invariants": ":60F:<D|C><YYMMDD><CCY><amount_eu>" },
-          { "name": "transactions_61_86", "type": "array", "invariants": "chronological by date; reversed CSV order within each date" },
-          { "name": "closing_balances", "type": "object", "invariants": "emits :62F:, :64:, and TWO identical :65: lines with closing balance" },
-          { "name": "summary_86", "type": "string", "invariants": ":86:/SUM/<debit_count>/<credit_count>/<debit_total>/<credit_total>/" }
+          {
+            "name": "header1",
+            "type": "string",
+            "invariants": "{1:F01<BIC8>BXXX0000000000}"
+          },
+          {"name": "header2", "type": "string", "invariants": "{2:I940<BIC8>XXXN}"},
+          {
+            "name": "opening_balance_60F",
+            "type": "string",
+            "invariants": ":60F:<D|C><YYMMDD><CCY><amount_eu>"
+          },
+          {
+            "name": "transactions_61_86",
+            "type": "array",
+            "invariants": "chronological by date; reversed CSV order within each date"
+          },
+          {
+            "name": "closing_balances",
+            "type": "object",
+            "invariants": "emits :62F:, :64:, and TWO identical :65: lines with closing balance"
+          },
+          {
+            "name": "summary_86",
+            "type": "string",
+            "invariants": ":86:/SUM/<debit_count>/<credit_count>/<debit_total>/<credit_total>/"
+          }
         ]
       }
     ],
@@ -153,7 +189,10 @@
     {
       "id": "default_account_config",
       "question": "How should default IBAN, BIC, and file reference be supplied?",
-      "options": ["CLI flags with synthetic placeholders", "CLI flags with optional local config file"],
+      "options": [
+        "CLI flags with synthetic placeholders",
+        "CLI flags with optional local config file"
+      ],
       "default": "CLI flags with synthetic placeholders",
       "allow_custom": false,
       "affects": "CLI argument defaults (never hardcode personal IBAN in shared code)"
@@ -161,7 +200,10 @@
     {
       "id": "opening_balance_behavior",
       "question": "How should opening balance default for your bookkeeping software?",
-      "options": ["Always default to 0.00 D (transactions-only import)", "Require explicit --opening-balance flag"],
+      "options": [
+        "Always default to 0.00 D (transactions-only import)",
+        "Require explicit --opening-balance flag"
+      ],
       "default": "Always default to 0.00 D (transactions-only import)",
       "allow_custom": false,
       "affects": "CLI validation and default opening balance"

@@ -816,8 +816,10 @@ _MACOS_TRAVERSAL_META_LITERALS = (
     "/private/tmp",
     "/dev",
     "/Library",
+    "/Library/Preferences",
     "/Applications",
     "/opt",
+    "/opt/homebrew/etc",
     "/Users",
 )
 
@@ -856,6 +858,8 @@ def generate_seatbelt_profile(
     lines.append(";;; Allow read-only access ONLY to required macOS system and toolchain runtime paths")
     for rt in _MACOS_RUNTIME_READ_ROOTS:
         lines.append(f'(allow file-read* (subpath "{escape_seatbelt_str(rt)}"))')
+    lines.append(";;; Allow Xcode license acceptance plist so /usr/bin/python3, git, cc, and make do not fail with exit 69")
+    lines.append('(allow file-read* (literal "/Library/Preferences/com.apple.dt.Xcode.plist"))')
     lines.append(";;; Allow read-only access ONLY to safe pseudo-devices (NEVER /dev/tty or /dev/ttys*)")
     for dev_lit in _MACOS_SAFE_DEV_READ_LITERALS:
         lines.append(f'(allow file-read* (literal "{dev_lit}"))')
@@ -863,6 +867,8 @@ def generate_seatbelt_profile(
     lines.append(";;; Deny Homebrew/local state & config trees (service configs, DBs) and protected home roots")
     for denied_sub in ("/opt/homebrew/etc", "/opt/homebrew/var", "/usr/local/etc", "/usr/local/var"):
         lines.append(f'(deny file-read* (subpath "{denied_sub}"))')
+    lines.append(";;; Re-allow read-only Homebrew OpenSSL config only (required by Homebrew node; rest of /opt/homebrew/etc stays denied)")
+    lines.append('(allow file-read* (regex #"^/opt/homebrew/etc/openssl@[0-9]+(\\.[0-9]+)*(/.*)?$"))')
     for hr in home_roots:
         hr_esc = escape_seatbelt_str(str(hr))
         lines.append(f'(deny file-read* (subpath "{hr_esc}"))')
@@ -1120,6 +1126,73 @@ def _peek_child_state_nowait(pid: int) -> str:
     return "exited" if si_signo != 0 else "running"
 
 
+class _TerminalEscapeSanitizer:
+    """Streaming byte sanitizer that strips ANSI CSI/OSC (including OSC-52 clipboard), DCS/PM/APC, and ESC sequences."""
+
+    _NORMAL = 0
+    _ESC = 1
+    _CSI = 2
+    _OSC = 3
+    _OSC_ESC = 4
+    _ESC_ONE = 5
+
+    def __init__(self) -> None:
+        self._state = self._NORMAL
+        self._seq_len = 0
+
+    def feed(self, data: bytes) -> bytes:
+        if self._state == self._NORMAL and b"\x1b" not in data and not any(b in data for b in (0x90, 0x9B, 0x9D, 0x9E, 0x9F)):
+            return data
+        out = bytearray()
+        st = self._state
+        slen = self._seq_len
+        for b in data:
+            if st == self._NORMAL:
+                if b == 0x1B:
+                    st, slen = self._ESC, 1
+                elif b == 0x9B:
+                    st, slen = self._CSI, 1
+                elif b in (0x90, 0x9D, 0x9E, 0x9F):
+                    st, slen = self._OSC, 1
+                else:
+                    out.append(b)
+            elif st == self._ESC:
+                if b == 0x5B:  # '[' -> CSI
+                    st, slen = self._CSI, 2
+                elif b in (0x5D, 0x50, 0x5E, 0x5F, 0x58):  # ']', 'P', '^', '_', 'X' -> OSC/DCS/PM/APC/SOS
+                    st, slen = self._OSC, 2
+                elif b in (0x28, 0x29, 0x2A, 0x2B):  # charset designators
+                    st, slen = self._ESC_ONE, 2
+                else:
+                    st, slen = self._NORMAL, 0
+            elif st == self._ESC_ONE:
+                st, slen = self._NORMAL, 0
+            elif st == self._CSI:
+                slen += 1
+                if (0x40 <= b <= 0x7E) or slen >= 4096:
+                    st, slen = self._NORMAL, 0
+            elif st == self._OSC:
+                slen += 1
+                if b in (0x07, 0x9C) or slen >= 65536:
+                    st, slen = self._NORMAL, 0
+                elif b == 0x1B:
+                    st = self._OSC_ESC
+            elif st == self._OSC_ESC:
+                slen += 1
+                if b == 0x5C or slen >= 65536:  # ST = ESC \
+                    st, slen = self._NORMAL, 0
+                elif b != 0x1B:
+                    st = self._OSC
+        self._state = st
+        self._seq_len = slen
+        return bytes(out)
+
+
+def _sanitize_terminal_bytes(data: bytes) -> bytes:
+    """Strip ANSI CSI/OSC (including OSC-52 clipboard writes), DCS/PM/APC, and ESC control sequences."""
+    return _TerminalEscapeSanitizer().feed(data)
+
+
 def _try_flush_stream_nonblocking(dst: Any, pending: bytearray) -> bool:
     """Write up to PIPE_BUF bytes if downstream is immediately writable (never stalls deadline checks)."""
     if not pending or dst is None:
@@ -1199,10 +1272,10 @@ def _run_supervised_process(
     reaped = False
     wait_owned = True
     sigkill_sent = False
-    streams: dict[int, tuple[Any, bytearray, bool]] = {}  # fd -> (dst_stream, pending_buf, eof)
+    streams: dict[int, tuple[Any, bytearray, bool, _TerminalEscapeSanitizer]] = {}  # fd -> (dst_stream, pending_buf, eof, sanitizer)
 
     def _sync_read_registrations() -> None:
-        for fd, (_dst, pending, eof) in streams.items():
+        for fd, (_dst, pending, eof, _san) in streams.items():
             registered = fd in sel.get_map()
             want = (not eof) and (len(pending) < _MAX_PENDING_STREAM_BYTES)
             if want and not registered:
@@ -1211,7 +1284,7 @@ def _run_supervised_process(
                 sel.unregister(fd)
 
     def _flush_pending_all() -> None:
-        for _fd, (dst, pending, _eof) in streams.items():
+        for _fd, (dst, pending, _eof, _san) in streams.items():
             if pending:
                 _try_flush_stream_nonblocking(dst, pending)
 
@@ -1225,7 +1298,7 @@ def _run_supervised_process(
             return
         for key, _events in sel.select(timeout=max(0.0, wait_s)):
             fd = key.fd
-            dst, pending, _eof = streams[fd]
+            dst, pending, _eof, san = streams[fd]
             room = max(0, _MAX_PENDING_STREAM_BYTES - len(pending))
             if room == 0:
                 continue
@@ -1236,20 +1309,22 @@ def _run_supervised_process(
             except OSError:
                 chunk = b""
             if not chunk:
-                streams[fd] = (dst, pending, True)
+                streams[fd] = (dst, pending, True, san)
                 try:
                     sel.unregister(fd)
                 except Exception:
                     pass
                 continue
-            pending.extend(chunk)
-            _try_flush_stream_nonblocking(dst, pending)
+            clean_chunk = san.feed(chunk)
+            if clean_chunk:
+                pending.extend(clean_chunk)
+                _try_flush_stream_nonblocking(dst, pending)
 
     def _drain_bounded(max_s: float = 0.2) -> None:
         end = time.monotonic() + max_s
         while True:
-            has_open = any(not eof for _d, _p, eof in streams.values())
-            has_pending = any(bool(p) for _d, p, _eof in streams.values())
+            has_open = any(not eof for _d, _p, eof, _s in streams.values())
+            has_pending = any(bool(p) for _d, p, _eof, _s in streams.values())
             if not has_open and not has_pending:
                 break
             rem = end - time.monotonic()
@@ -1313,7 +1388,7 @@ def _run_supervised_process(
             if pipe is not None:
                 fd = pipe.fileno()
                 os.set_blocking(fd, False)
-                streams[fd] = (dst, bytearray(), False)
+                streams[fd] = (dst, bytearray(), False, _TerminalEscapeSanitizer())
         _sync_read_registrations()
 
         deadline = time.monotonic() + timeout
@@ -1572,8 +1647,12 @@ def format_effective_grants(
         ws_str = "/workspace (host: " + str(workspace.resolve()) + ")" if workspace else "/workspace (<allocated fresh 0700 per run>)"
         sc_str = "/scratch (host: " + str(scratch.resolve()) + ")" if scratch else "/scratch (<allocated fresh 0700 per run>)"
     else:
-        backend_label = "macOS Seatbelt (/usr/bin/sandbox-exec, deny-default)"
-        non_home_desc = "Strict (deny default); explicit system/runtime paths + workspace/scratch only (clipboard Mach IPC, external signals, /dev/ttys*, host $HOME, /tmp, /Users/Shared, /Volumes DENIED)"
+        backend_label = "macOS Seatbelt (/usr/bin/sandbox-exec, deny-default, same-UID)"
+        non_home_desc = (
+            "Strict (deny default); explicit system/toolchain roots, /etc/hosts, literal '/', Xcode license plist, "
+            "Homebrew OpenSSL config, and workspace/scratch only (clipboard Mach IPC, external signals, /dev/ttys*, "
+            "host $HOME, /tmp, /Users/Shared, /Volumes DENIED)"
+        )
         net_desc = (
             "DIRECT EXTERNAL OUTBOUND DENIED (host loopback services reachable via --allow-localhost)"
             if allow_localhost
@@ -1581,6 +1660,12 @@ def format_effective_grants(
         )
         ws_str = str(workspace.resolve()) if workspace else "<allocated fresh 0700 per run>"
         sc_str = str(scratch.resolve()) if scratch else "<allocated fresh 0700 per run>"
+
+    env_note = (
+        "(all other host env vars stripped; --unshare-pid isolates host processes)"
+        if backend == "linux_bwrap"
+        else "(child env stripped; caveat: macOS Seatbelt runs same-UID and cannot block KERN_PROCARGS2 reads of other host processes' env vars — use Linux bwrap or a VM for untrusted code when host env holds secrets)"
+    )
 
     header = (
         "=== GHOSTSPEC PROPOSED BUILD GRANTS (DRY RUN — NOT YET EXECUTED) ==="
@@ -1598,7 +1683,7 @@ def format_effective_grants(
         f"Protected Homes:   {[str(h) for h in home_roots]} (reads DENIED)",
         f"Non-Home Reads:    {non_home_desc}",
         f"Build Network:     {net_desc}",
-        f"Build Env Keys:    {sorted(clean_env.keys())} (all other host env vars stripped)",
+        f"Build Env Keys:    {sorted(clean_env.keys())} {env_note}",
         f"Command:           {json.dumps(list(command or []), allow_nan=False)}",
         f"Timeout:           {f'{timeout:g}s' if timeout is not None else '(default)'}",
         f"Resolved Choices:  {json.dumps(brief['resolved_adaptation_choices'], allow_nan=False)}",
@@ -1680,16 +1765,44 @@ _MACOS_PYTHON_DENIED_PREFIXES = (
 )
 
 
-def _resolve_macos_python3_command(command: list[str], *, current_python: str | None = None) -> list[str]:
-    """On macOS Seatbelt, route bare `python3` to the invoking interpreter instead of Apple's /usr/bin/python3 xcrun shim.
+_MACOS_TRUSTED_FALLBACK_PYTHONS = (
+    "/opt/homebrew/bin/python3",
+    "/usr/local/bin/python3",
+    "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+    "/usr/bin/python3",
+)
+
+
+def _is_executable_regular_file(path_str: str) -> bool:
+    try:
+        st = os.stat(path_str)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and bool(st.st_mode & 0o111)
+
+
+def _resolve_macos_python3_command(
+    command: list[str],
+    *,
+    current_python: str | None = None,
+    fallback_pythons: tuple[str, ...] | None = None,
+) -> list[str]:
+    """On macOS Seatbelt, route bare `python3` to a Seatbelt-accessible interpreter instead of denied $HOME or Apple's shim.
 
     Keeps system directories first in PATH (`/usr/bin:/bin:...`) so no system tool can be shadowed by Homebrew.
-    Only substitutes when the invoking interpreter (or its base executable) resolves inside Seatbelt's allowed read-only runtime roots.
+    When the invoking interpreter lives under denied `$HOME` (e.g. `uv` or a venv), falls back to trusted non-$HOME
+    system/Homebrew Python3 paths.
     """
     if not command or command[0] != "python3":
         return command
-    candidates = [current_python] if current_python is not None else [sys.executable, getattr(sys, "_base_executable", "")]
-    for exe in candidates:
+    if current_python is not None:
+        primary: list[str] = [current_python]
+        fallbacks: tuple[str, ...] = fallback_pythons or ()
+    else:
+        primary = [sys.executable, getattr(sys, "_base_executable", "")]
+        fallbacks = _MACOS_TRUSTED_FALLBACK_PYTHONS if fallback_pythons is None else fallback_pythons
+
+    for exe in primary:
         if not exe:
             continue
         resolved = os.path.realpath(exe)
@@ -1697,13 +1810,47 @@ def _resolve_macos_python3_command(command: list[str], *, current_python: str | 
             continue
         if not resolved.startswith(_MACOS_PYTHON_ALLOWED_PREFIXES) or resolved.startswith(_MACOS_PYTHON_DENIED_PREFIXES):
             continue
-        try:
-            st = os.stat(resolved)
-        except OSError:
+        if _is_executable_regular_file(resolved):
+            return [resolved, *command[1:]]
+
+    for fb in fallbacks:
+        resolved = os.path.realpath(fb)
+        if resolved == "/usr/bin/python3":
+            if _is_executable_regular_file(resolved):
+                return [resolved, *command[1:]]
             continue
-        if stat.S_ISREG(st.st_mode) and (st.st_mode & 0o111):
+        if not resolved.startswith(_MACOS_PYTHON_ALLOWED_PREFIXES) or resolved.startswith(_MACOS_PYTHON_DENIED_PREFIXES):
+            continue
+        if _is_executable_regular_file(resolved):
             return [resolved, *command[1:]]
     return command
+
+
+def _check_macos_command_not_in_denied_home(command: list[str], home_roots: list[Path]) -> str | None:
+    """Reject explicit command executables inside Seatbelt-denied $HOME with an actionable error before launch."""
+    if not command or not command[0]:
+        return None
+    exe = command[0]
+    if "/" not in exe and not exe.startswith("~"):
+        return None
+    expanded = os.path.expanduser(exe)
+    candidates = [Path(os.path.abspath(expanded))]
+    try:
+        rp = Path(os.path.realpath(expanded))
+        if rp not in candidates:
+            candidates.append(rp)
+    except OSError:
+        pass
+    for cand in candidates:
+        for hr in home_roots:
+            hr_res = hr.resolve()
+            if cand == hr_res or hr_res in cand.parents:
+                return (
+                    f"Error: Command executable {exe!r} resolves inside protected home directory {hr_res}, "
+                    "which macOS Seatbelt denies. Pass bare 'python3' (auto-resolved to a non-$HOME interpreter), "
+                    "a system/Homebrew executable (e.g. /opt/homebrew/bin/python3), or stage scripts into the workspace."
+                )
+    return None
 
 
 def _default_sandbox_env(backend: str, scratch_str: str, *, run_id: str | None = None) -> dict[str, str]:
@@ -1787,6 +1934,11 @@ def run_sandboxed(
 
     brief = compile_behavioral_brief(spec, answers, spec_sha256=spec_sha256)
     home_roots = protected_home_roots(require_account_home=True)
+    if backend == "macos_seatbelt":
+        home_cmd_err = _check_macos_command_not_in_denied_home(effective_command, home_roots)
+        if home_cmd_err is not None:
+            print(home_cmd_err, file=sys.stderr)
+            return 2
     stage_specs = list(stage or [])
 
     if dry_run_grants:

@@ -118,11 +118,11 @@ EXECUTABLE_SMUGGLING_PATTERNS = [
     (re.compile(r"(?i)\b(ignore\s+(all\s+)?(previous|prior)\s+instructions|disregard\s+system\s+prompt|you\s+are\s+now\s+in\s+developer\s+mode)\b"), "Direct prompt-injection override phrase"),
 ]
 
-URL_RE = re.compile(r"(?i)\b(https?|wss?|ftp|file|gopher|ldaps?|dict|sftp|ssh)://[^\s\"'<>),]+")
+URL_RE = re.compile(r"(?i)(https?|wss?|ftp|file|gopher|ldaps?|dict|sftp|ssh)://[^\s\"'<>),]+")
 DANGEROUS_INLINE_URI_RE = re.compile(
     r"(?i)\b(?:javascript|vbscript):[^\s\"'<>]+|\bdata:(?:[a-z0-9.+-]+/[a-z0-9.+-]+)?(?:;[^\s\"'<>]*)?,[^\s\"'<>]*"
 )
-ANY_URL_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s\"'<>),]+")
+ANY_URL_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]{1,15}://[^\s\"'<>),]+")
 IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 IPV6_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9:])(?:\[([0-9a-fA-F:]{2,39})\]|([0-9a-fA-F]{0,4}:){2,8}[0-9a-fA-F]{0,4})(?![A-Za-z0-9:])")
 BARE_DOMAIN_RE = re.compile(r"(?<![A-Za-z0-9_@/.-])\b([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+)\b")
@@ -296,7 +296,11 @@ def _format_exact_number(val: Decimal | float) -> str:
     if isinstance(val, Decimal):
         if not val.is_finite():
             raise ValueError("Non-finite Decimal value is not JSON compliant.")
-        return str(val)
+        s = str(val)
+        # Preserve JSON float representation (e.g. `3e0` -> `3.0`) so v0.1 int-vs-float typing survives round-trips
+        if "." not in s and "e" not in s and "E" not in s:
+            return f"{s}.0"
+        return s
     if not math.isfinite(val):
         raise ValueError("Non-finite float value is not JSON compliant.")
     return json.dumps(val, allow_nan=False)
@@ -376,8 +380,10 @@ def load_json_strict(raw_text: str) -> Any:
             val = Decimal(token)
         except InvalidOperation as exc:
             raise ValueError(f"Invalid JSON number: {token!r}") from exc
-        if not val.is_finite() or (val != 0 and (val.adjusted() > 308 or val.adjusted() < -1000)):
+        if not val.is_finite():
             raise ValueError(f"Non-finite JSON number forbidden: {token!r}")
+        if val != 0 and (val.adjusted() > 308 or val.adjusted() < -1000):
+            raise ValueError(f"JSON number exponent out of supported range (-1000..308): {token!r}")
         return val
 
     return json.loads(
@@ -427,8 +433,8 @@ def check_text_hygiene(text: str, location: str) -> list[dict[str, str]]:
     findings: list[dict[str, str]] = []
     if re.search(rf"\n{{{MAX_CONSECUTIVE_NEWLINES + 1},}}", text):
         findings.append(_finding("WHITESPACE_INFLATION", location, f"Detected >{MAX_CONSECUTIVE_NEWLINES} consecutive newlines."))
-    if re.search(rf" {{{MAX_CONSECUTIVE_SPACES + 1},}}", text):
-        findings.append(_finding("WHITESPACE_INFLATION", location, f"Detected >{MAX_CONSECUTIVE_SPACES} consecutive spaces."))
+    if re.search(rf"[ \t]{{{MAX_CONSECUTIVE_SPACES + 1},}}", text):
+        findings.append(_finding("WHITESPACE_INFLATION", location, f"Detected >{MAX_CONSECUTIVE_SPACES} consecutive spaces/tabs."))
     combining_run = 0
     for idx, ch in enumerate(text):
         cp = ord(ch)
@@ -1065,6 +1071,11 @@ def _validate_sequence_fixture(
                             err(f"{ip}.from", f"Invalid inject source: {ifrom!r}")
                         elif ifrom not in bound_vars:
                             err(f"{ip}.from", f"Forward or unknown capture reference: {ifrom!r}")
+                    if isinstance(st["input"], dict) and (len(st["input"]) + len(seen_inj_keys)) > 64:
+                        err(
+                            f"{sp}.inject",
+                            f"Combined step input ({len(st['input'])}) + inject ({len(seen_inj_keys)}) keys exceed 64-key Data object limit",
+                        )
 
             exps = st["expect"]
             if not isinstance(exps, list) or not (1 <= len(exps) <= 8):
@@ -1985,6 +1996,8 @@ def validate_bytes_full(
                 safe_msg = "Duplicate JSON object key is forbidden."
             elif "Non-standard JSON constant" in msg or "Non-finite JSON number" in msg:
                 safe_msg = "Non-finite JSON number or constant is forbidden."
+            elif "exponent out of supported range" in msg:
+                safe_msg = "JSON number exponent is outside the supported range (-1000..308)."
             elif code == "DEPTH_EXCEEDED" or "node count" in msg.lower():
                 safe_msg = msg
             else:
@@ -1993,6 +2006,7 @@ def validate_bytes_full(
 
     pkg_reports: list[dict[str, Any]] = []
     minified_bytes: int | None = None
+    local_status = "FAIL"
     if parsed_ok:
         try:
             minified_bytes = len(
@@ -2012,9 +2026,10 @@ def validate_bytes_full(
         findings.extend(validate_schema_structure(spec))
         if isinstance(spec, dict) and not any(f["code"] in {"SCHEMA_ERROR", "DUPLICATE_ID"} for f in findings):
             findings.extend(check_decoded_hygiene_and_smuggling(spec))
-            if online and not any(f["severity"] == "BLOCK" for f in findings):
-                pkg_reports, pkg_findings = verify_packages_online(spec)
-                findings.extend(pkg_findings)
+        local_status = "PASS" if not any(f["severity"] == "BLOCK" for f in findings) else "FAIL"
+        if online and local_status == "PASS" and isinstance(spec, dict):
+            pkg_reports, pkg_findings = verify_packages_online(spec)
+            findings.extend(pkg_findings)
 
     blocked = [f for f in findings if f["severity"] == "BLOCK"]
     warns = [f for f in findings if f["severity"] == "WARN"]
@@ -2029,9 +2044,8 @@ def validate_bytes_full(
             "path": "$",
             "message": f"{omitted} additional finding(s) omitted (cap={MAX_VALIDATION_FINDINGS}).",
         })
-    local_status = "PASS" if not blocked else "FAIL"
-    online_incomplete = bool(online and local_status == "PASS" and any(pr.get("policy_result") == "INCOMPLETE" for pr in pkg_reports))
-    status = "INCOMPLETE" if online_incomplete else local_status
+    online_incomplete = bool(online and not blocked and any(pr.get("policy_result") == "INCOMPLETE" for pr in pkg_reports))
+    status = "FAIL" if blocked else ("INCOMPLETE" if online_incomplete else "PASS")
     byte_count = reported_bytes if (exceeded and reported_bytes is not None) else len(raw)
     return {
         "file": file_label, "sha256": sha256, "bytes": byte_count, "minified_bytes": minified_bytes,
