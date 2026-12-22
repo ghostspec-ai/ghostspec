@@ -61,14 +61,16 @@ class TestV022Hardening(unittest.TestCase):
 
         # 3. $HOME / uv Python auto-fallback and explicit $HOME command rejection
         if os.name != "nt":
-            resolved = sandbox._resolve_macos_python3_command(
-                ["python3", "-V"],
-                current_python="/Users/alice/.local/bin/python3.11",
-                fallback_pythons=("/opt/homebrew/bin/python3", "/usr/bin/python3"),
-            )
-            if any(Path(p).exists() for p in ("/opt/homebrew/bin/python3", "/usr/bin/python3")):
-                self.assertNotEqual(resolved[0], "python3")
-                self.assertFalse(resolved[0].startswith("/Users/alice"))
+            with (
+                mock.patch.object(sandbox.os.path, "realpath", side_effect=lambda p: p),
+                mock.patch.object(sandbox, "_is_executable_regular_file", side_effect=lambda p: p == "/opt/homebrew/bin/python3"),
+            ):
+                resolved = sandbox._resolve_macos_python3_command(
+                    ["python3", "-V"],
+                    current_python="/Users/alice/.local/bin/python3.11",
+                    fallback_pythons=("/opt/homebrew/bin/python3", "/usr/bin/python3"),
+                )
+            self.assertEqual(resolved, ["/opt/homebrew/bin/python3", "-V"])
 
             err = sandbox._check_macos_command_not_in_denied_home(
                 ["/Users/alice/.local/bin/python3.11", "run.py"],

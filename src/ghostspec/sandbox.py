@@ -858,8 +858,10 @@ def generate_seatbelt_profile(
     lines.append(";;; Allow read-only access ONLY to required macOS system and toolchain runtime paths")
     for rt in _MACOS_RUNTIME_READ_ROOTS:
         lines.append(f'(allow file-read* (subpath "{escape_seatbelt_str(rt)}"))')
-    lines.append(";;; Allow Xcode license acceptance plist so /usr/bin/python3, git, cc, and make do not fail with exit 69")
+    lines.append(";;; Allow Xcode license plist, xcode_select_link, and versioned Xcode bundles so /usr/bin/python3, git, cc, and make work")
     lines.append('(allow file-read* (literal "/Library/Preferences/com.apple.dt.Xcode.plist"))')
+    lines.append('(allow file-read* (literal "/private/var/db/xcode_select_link"))')
+    lines.append('(allow file-read* (regex #"^/Applications/Xcode[^/]*\\.app(/.*)?$"))')
     lines.append(";;; Allow read-only access ONLY to safe pseudo-devices (NEVER /dev/tty or /dev/ttys*)")
     for dev_lit in _MACOS_SAFE_DEV_READ_LITERALS:
         lines.append(f'(allow file-read* (literal "{dev_lit}"))')
