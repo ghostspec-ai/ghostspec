@@ -50,21 +50,21 @@ PGP_PRIVATE_KEY_RE = re.compile(
 SECRET_PATTERNS = [
     (PEM_PRIVATE_KEY_RE, "PEM Private Key"),
     (PGP_PRIVATE_KEY_RE, "PGP Private Key"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AWS Access Key ID"),
+    (re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}\b"), "AWS Access Key ID"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])aws[_-]?secret[_-]?(?:access[_-]?)?key(?![A-Za-z0-9])['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9/+=]{40}['\"]?"), "AWS Secret Access Key"),
-    (re.compile(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b"), "GitHub token"),
-    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"), "GitHub fine-grained PAT"),
+    (re.compile(r"(?<![A-Za-z0-9])(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b"), "GitHub token"),
+    (re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{22,}\b"), "GitHub fine-grained PAT"),
     (re.compile(r"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{20,}\b"), "GitLab personal access token"),
     (re.compile(r"(?<![A-Za-z0-9])npm_[A-Za-z0-9]{20,}\b"), "npm access token"),
-    (re.compile(r"\b(sk|rk)_(live|test)_[A-Za-z0-9]{16,}\b"), "Stripe API key"),
-    (re.compile(r"\bsk-(proj-|ant-)?[A-Za-z0-9_-]{24,}\b"), "LLM provider API key (sk-...)"),
-    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b"), "Slack token"),
-    (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "Google API key"),
+    (re.compile(r"(?<![A-Za-z0-9])(sk|rk)_(live|test)_[A-Za-z0-9]{16,}\b"), "Stripe API key"),
+    (re.compile(r"(?<![A-Za-z0-9])sk-(proj-|ant-)?[A-Za-z0-9_-]{24,}\b"), "LLM provider API key (sk-...)"),
+    (re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{16,}\b"), "Slack token"),
+    (re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}\b"), "Google API key"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,}\b"), "JWT token"),
     (re.compile(r"(?i)\bAuthorization\s*:\s*(?:Bearer|Basic)\s+[A-Za-z0-9_/+=-]{12,}"), "Authorization credential header"),
     (
         re.compile(
-            r"(?i)(?:https?|postgres(?:ql)?|mysql|mariadb|mssql|mongodb|rediss?|amqps?|s?ftp)(?:\+[a-z0-9.-]+)?://[^\s/@:]*:[^\s/@]+@[^\s/]+"
+            r"(?i)[a-z][a-z0-9+.-]{1,24}://[^\s/@:]*:[^\s/@]+@[^\s/]+"
         ),
         "Credential-bearing URL",
     ),
@@ -423,6 +423,7 @@ def _run_git_bounded(
     incomplete = False
     safe_env = dict(env)
     safe_env["GIT_NO_LAZY_FETCH"] = "1"
+    safe_env["GIT_ALLOW_PROTOCOL"] = "none"
     popen_kw: dict[str, Any] = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.DEVNULL,
@@ -723,6 +724,7 @@ _GIT_ENV = {
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_TERMINAL_PROMPT": "0",
     "GIT_NO_LAZY_FETCH": "1",
+    "GIT_ALLOW_PROTOCOL": "none",
     "LC_ALL": "C.UTF-8",
 }
 _LOCAL_ONLY_WARNING = "Local extraction artifact — review before sharing; do not commit raw excerpts from private repos."
@@ -1100,6 +1102,7 @@ def _run_git_bounded_windows(
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": "none",
         "LC_ALL": "C.UTF-8",
     }
     for key in ("SystemRoot", "COMSPEC", "TEMP", "TMP"):

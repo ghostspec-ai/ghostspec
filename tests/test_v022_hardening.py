@@ -237,6 +237,7 @@ class TestV022Hardening(unittest.TestCase):
             ],
         )
         self.assertEqual(scrubber._GIT_ENV.get("GIT_NO_LAZY_FETCH"), "1")
+        self.assertEqual(scrubber._GIT_ENV.get("GIT_ALLOW_PROTOCOL"), "none")
 
     def test_fmt_raw_cap_v01_float_roundtrip_and_contract_parity(self) -> None:
         # 1. `fmt -i` falls back to minified when pretty-printing overflows 64 KiB raw cap while minified fits within 50 KB
@@ -475,6 +476,7 @@ class TestV022Hardening(unittest.TestCase):
                 subprocess.run(["git", "config", "extensions.partialClone", "origin"], cwd=repo, check=True)
                 subprocess.run(["git", "config", "remote.origin.url", str(td_p / "fake_remote")], cwd=repo, check=True)
                 subprocess.run(["git", "config", "remote.origin.promisor", "true"], cwd=repo, check=True)
+                subprocess.run(["git", "config", "protocol.file.allow", "always"], cwd=repo, check=True)
                 subprocess.run(
                     ["git", "config", "remote.origin.uploadpack", f"touch {marker}; git-upload-pack"],
                     cwd=repo,
@@ -586,13 +588,27 @@ class TestV022Hardening(unittest.TestCase):
             self.assertEqual(r_utf8.returncode, 0, msg=r_utf8.stderr + r_utf8.stdout)
             self.assertEqual(r_utf8.stdout, "start 🎉 tests passed\n❌ 1 failed\n❯ app.test.ts\nПривет “quoted” 知\n")
 
-        # P2-3: Remaining scrub gaps (password-only/driver DSNs, underscore-prefixed glpat/npm, hyphen/NBSP/multi-space IBANs)
+        # P2-3: Remaining scrub gaps (password-only/driver/generic DSNs, underscore-prefixed tokens, hyphen/NBSP/multi-space IBANs)
         for sec in (
             "redis://:secretpass123@cache.example.com/0",
             "postgresql+psycopg2://app:s3cr3tpass@db.example.com/app",
             "mssql://sa:s3cr3tpass@sql.example.com/db",
+            "clickhouse://user:s3cr3tpass@ch.example.com:9000/db",
+            "oracle://sys:s3cr3tpass@ora.example.com:1521/orcl",
+            "snowflake://acct:s3cr3tpass@sf.example.com/db",
+            "nats://usr:s3cr3tpass@nats.example.com:4222",
+            "smtp://mailer:s3cr3tpass@mail.example.com:587",
+            "ssh://deploy:s3cr3tpass@bastion.example.com",
+            "sqlserver://sa:s3cr3tpass@mssql.example.com:1433",
             "x_glpat-AbCdEf1234567890_-xyz123",
             "TOKEN_npm_AbCdEf123456789012345678901234567890",
+            "MY_ghp_0123456789abcdef0123456789abcdef0123",
+            "X_github_pat_0123456789abcdef0123456789",
+            "K_sk_live_0123456789abcdef0123",
+            "KEY_sk-ant-0123456789abcdef0123456789",
+            "T_xoxb-0123456789abcdef0123",
+            "K_AKIA0123456789ABCDEF",
+            "K_AIza0123456789abcdef0123456789abcdef012",
         ):
             findings = scrubber.scrub_text(sec)
             self.assertTrue(
@@ -613,29 +629,49 @@ class TestV022Hardening(unittest.TestCase):
             self.assertIn("[REDACTED:IBAN]", red)
             self.assertTrue(red.endswith(" today"), msg=f"Trailing text lost in redaction: {red!r}")
 
-        # P2-4: Protocol-relative `//host/...` and non-web network schemes caught as UNMANIFESTED_URL
+        # P2-4: Protocol-relative `//host/...` caught as UNMANIFESTED_URL; non-web & generic schemes caught as FORBIDDEN_URL_SCHEME (even on declared hosts!)
+        proto_spec = json.loads(EXAMPLE_MT940.read_text(encoding="utf-8"))
+        proto_spec["intent"]["outcomes"][0] += " ref //evil.example/p.js"
+        res_proto = validator.validate_bytes_full(json.dumps(proto_spec).encode("utf-8"))
+        self.assertEqual(res_proto["status"], "FAIL")
+        self.assertTrue(any(f["code"] == "UNMANIFESTED_URL" for f in res_proto["findings"]), res_proto["findings"])
+        self.assertIn("evil.example", validator.extract_all_hosts(proto_spec))
+
         for u in (
-            "//evil.example/p.js",
+            "ssh://declared.example.com/r",
+            "ftp://declared.example.com/f",
+            "sftp://declared.example.com/f",
             "redis://evil.example/0",
             "postgres://evil.example/db",
             "postgresql+psycopg2://evil.example/db",
             "mongodb+srv://evil.example/db",
             "amqp://evil.example/",
             "git://evil.example/r.git",
-            "ssh://evil.example/r",
-            "ftp://evil.example/f",
-            "sftp://evil.example/f",
             "mssql://evil.example/db",
+            "tcp://evil.example:9000",
+            "nats://evil.example:4222",
+            "mqtt://evil.example:1883",
+            "smb://evil.example/share",
+            "rsync://evil.example/mod",
+            "svn://evil.example/repo",
+            "telnet://evil.example",
+            "smtp://evil.example:25",
+            "clickhouse://evil.example:9000/db",
         ):
             u_spec = json.loads(EXAMPLE_MT940.read_text(encoding="utf-8"))
+            u_spec["manifest"]["app_runtime_requirements"]["network"] = "manifest_domains_only"
+            u_spec["manifest"]["external_domains"].append({
+                "domain": "declared.example.com", "purpose": "Declared API host", "required": True, "auth_type": "none",
+            })
             u_spec["intent"]["outcomes"][0] += f" ref {u}"
             res_u = validator.validate_bytes_full(json.dumps(u_spec).encode("utf-8"))
             self.assertEqual(res_u["status"], "FAIL", msg=f"Expected FAIL for {u!r}")
             self.assertTrue(
-                any(f["code"] == "UNMANIFESTED_URL" for f in res_u["findings"]),
-                msg=f"Expected UNMANIFESTED_URL for {u!r}, got {res_u['findings']}",
+                any(f["code"] == "FORBIDDEN_URL_SCHEME" for f in res_u["findings"]),
+                msg=f"Expected FORBIDDEN_URL_SCHEME for {u!r}, got {res_u['findings']}",
             )
-            self.assertIn("evil.example", validator.extract_all_hosts(u_spec), msg=f"Host missing for {u!r}")
+            expected_host = "declared.example.com" if "declared.example.com" in u else "evil.example"
+            self.assertIn(expected_host, validator.extract_all_hosts(u_spec), msg=f"Host missing for {u!r}")
 
         # Neutral `// comment` and JSON pointer `/items/0/name` must NOT false-positive
         clean_spec = json.loads(EXAMPLE_MT940.read_text(encoding="utf-8"))

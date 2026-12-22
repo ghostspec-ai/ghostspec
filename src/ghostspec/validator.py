@@ -118,9 +118,7 @@ EXECUTABLE_SMUGGLING_PATTERNS = [
     (re.compile(r"(?i)\b(ignore\s+(all\s+)?(previous|prior)\s+instructions|disregard\s+system\s+prompt|you\s+are\s+now\s+in\s+developer\s+mode)\b"), "Direct prompt-injection override phrase"),
 ]
 
-URL_RE = re.compile(
-    r"(?i)(https?|wss?|ftp|file|gopher|ldaps?|dict|sftp|ssh|git|rediss?|postgres(?:ql)?|mysql|mariadb|mssql|mongodb|amqps?)(?:\+[a-z0-9.-]+)?://[^\s\"'<>),]+"
-)
+URL_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]{1,24}://[^\s\"'<>),]+")
 WWW_URL_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9.-])(www\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?:/[^\s\"'<>),]*)?"
 )
@@ -1382,7 +1380,7 @@ def _check_url_span(
         findings.append(_finding("URL_USERINFO_FORBIDDEN", path, "URL with embedded userinfo/credentials is forbidden."))
         return
     scheme = parsed_u.scheme.lower()
-    if scheme in {"file", "gopher", "ldap", "ldaps", "dict"}:
+    if scheme not in {"http", "https", "ws", "wss"}:
         findings.append(_finding("FORBIDDEN_URL_SCHEME", path, f"Forbidden URL scheme {scheme}://."))
         return
     if port_val is not None and not (1 <= port_val <= 65535):
