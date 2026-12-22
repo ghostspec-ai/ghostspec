@@ -118,11 +118,19 @@ EXECUTABLE_SMUGGLING_PATTERNS = [
     (re.compile(r"(?i)\b(ignore\s+(all\s+)?(previous|prior)\s+instructions|disregard\s+system\s+prompt|you\s+are\s+now\s+in\s+developer\s+mode)\b"), "Direct prompt-injection override phrase"),
 ]
 
-URL_RE = re.compile(r"(?i)(https?|wss?|ftp|file|gopher|ldaps?|dict|sftp|ssh)://[^\s\"'<>),]+")
+URL_RE = re.compile(
+    r"(?i)(https?|wss?|ftp|file|gopher|ldaps?|dict|sftp|ssh|git|rediss?|postgres(?:ql)?|mysql|mariadb|mssql|mongodb|amqps?)(?:\+[a-z0-9.-]+)?://[^\s\"'<>),]+"
+)
+WWW_URL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9.-])(www\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?:/[^\s\"'<>),]*)?"
+)
+PROTO_RELATIVE_URL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9:/])//([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?::\d{1,5})?(?:/[^\s\"'<>),]*)?"
+)
 DANGEROUS_INLINE_URI_RE = re.compile(
     r"(?i)\b(?:javascript|vbscript):[^\s\"'<>]+|\bdata:(?:[a-z0-9.+-]+/[a-z0-9.+-]+)?(?:;[^\s\"'<>]*)?,[^\s\"'<>]*"
 )
-ANY_URL_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]{1,15}://[^\s\"'<>),]+")
+ANY_URL_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]{1,24}://[^\s\"'<>),]+")
 IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 IPV6_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9:])(?:\[([0-9a-fA-F:]{2,39})\]|([0-9a-fA-F]{0,4}:){2,8}[0-9a-fA-F]{0,4})(?![A-Za-z0-9:])")
 BARE_DOMAIN_RE = re.compile(r"(?<![A-Za-z0-9_@/.-])\b([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+)\b")
@@ -528,6 +536,19 @@ def iter_all_strings_and_keys(obj: Any, path: str = "$", depth: int = 0) -> Iter
             yield from iter_all_strings_and_keys(v, child_path, depth + 1)
 
 
+def _is_proto_relative_host(host: str) -> bool:
+    if is_ip_literal(host):
+        return True
+    if "." not in host:
+        return False
+    tld = host.rsplit(".", 1)[-1]
+    if tld in BLOCKED_TLDS or tld in SUSPICIOUS_OR_WEB_TLDS:
+        return True
+    if tld in BENIGN_FILE_TLDS:
+        return False
+    return (tld.isalpha() and 2 <= len(tld) <= 24) or tld.startswith("xn--")
+
+
 def extract_all_hosts(spec: Any) -> list[str]:
     """Shared host extractor parsing URL authorities AND bare domains across the entire decoded spec."""
     hosts: set[str] = set()
@@ -539,6 +560,12 @@ def extract_all_hosts(spec: Any) -> list[str]:
                     hosts.add(h)
             except ValueError:
                 pass
+        for m in WWW_URL_RE.finditer(val):
+            hosts.add(m.group(1).lower())
+        for m in PROTO_RELATIVE_URL_RE.finditer(val):
+            h = m.group(1).lower()
+            if _is_proto_relative_host(h):
+                hosts.add(h)
         for m in BARE_DOMAIN_RE.finditer(val):
             tok = m.group(1).lower()
             tld = tok.rsplit(".", 1)[-1]
@@ -1355,7 +1382,7 @@ def _check_url_span(
         findings.append(_finding("URL_USERINFO_FORBIDDEN", path, "URL with embedded userinfo/credentials is forbidden."))
         return
     scheme = parsed_u.scheme.lower()
-    if scheme not in {"http", "https", "ws", "wss"}:
+    if scheme in {"file", "gopher", "ldap", "ldaps", "dict"}:
         findings.append(_finding("FORBIDDEN_URL_SCHEME", path, f"Forbidden URL scheme {scheme}://."))
         return
     if port_val is not None and not (1 <= port_val <= 65535):
@@ -1430,6 +1457,15 @@ def check_decoded_hygiene_and_smuggling(spec: dict[str, Any]) -> list[dict[str, 
 
             for m in URL_RE.finditer(val):
                 _check_url_span(m.group(0), path, in_fixtures, declared_domains, findings)
+            for m in WWW_URL_RE.finditer(val):
+                # Skip if already part of a scheme URL (e.g. https://www.example.com)
+                if m.start() >= 3 and val[m.start() - 3 : m.start()] == "://":
+                    continue
+                _check_url_span("https://" + m.group(0), path, in_fixtures, declared_domains, findings)
+            for m in PROTO_RELATIVE_URL_RE.finditer(val):
+                host_cand = m.group(1).lower()
+                if _is_proto_relative_host(host_cand):
+                    _check_url_span("https:" + m.group(0), path, in_fixtures, declared_domains, findings)
 
             if not is_manifest_domain_field:
                 if (not is_key) and _BARE_DOMAIN_EXEMPT_PATH_RE.fullmatch(path) is not None:

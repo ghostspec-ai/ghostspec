@@ -390,7 +390,7 @@ class TestGhostspecV01(unittest.TestCase):
                 "--answers", '{"client_surface": "cli_tool"}',
                 "--stage", f"{script}:emit_trace.py",
                 "--keep-dir",
-                "--", sys.executable, "emit_trace.py",
+                "--", "python3", "emit_trace.py",
             )
             self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
             kept_line = [ln for ln in res.stderr.splitlines() if "Kept sandbox dir:" in ln][0]
@@ -429,7 +429,7 @@ class TestGhostspecV01(unittest.TestCase):
 
             res_to = run_cli(
                 "run-sandboxed", str(EXAMPLE_V01), "--timeout", "0.5",
-                "--", sys.executable, "-c", "import time; time.sleep(5)",
+                "--", "python3", "-c", "import time; time.sleep(5)",
             )
             self.assertEqual(res_to.returncode, 124)
 

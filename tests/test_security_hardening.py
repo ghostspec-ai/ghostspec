@@ -365,7 +365,7 @@ class TestSecurityHardening(unittest.TestCase):
                 rc_to = run_cli(
                     "run-sandboxed", str(EXAMPLE_MT940),
                     "--timeout", "0.8", "--keep-dir",
-                    "--", sys.executable, "-c", delayed_script,
+                    "--", "python3", "-c", delayed_script,
                 )
                 self.assertEqual(rc_to.returncode, 124)
                 import re, shutil, time
@@ -798,7 +798,7 @@ class TestSecurityHardening(unittest.TestCase):
                     PYTHONPATH=str(ROOT / "src"),
                 )
                 rc = subprocess.run(
-                    [sys.executable, "-m", "ghostspec.cli", "run-sandboxed", str(EXAMPLE_MT940), "--", sys.executable, "-c", probe],
+                    [sys.executable, "-m", "ghostspec.cli", "run-sandboxed", str(EXAMPLE_MT940), "--", "python3", "-c", probe],
                     capture_output=True, text=True, env=env,
                 )
                 self.assertEqual(rc.returncode, 0, msg=rc.stderr + rc.stdout)
@@ -815,7 +815,7 @@ class TestSecurityHardening(unittest.TestCase):
                 )
                 rc_early = run_cli(
                     "run-sandboxed", str(EXAMPLE_MT940), "--keep-dir",
-                    "--", sys.executable, "-c", early_script,
+                    "--", "python3", "-c", early_script,
                 )
                 self.assertEqual(rc_early.returncode, 0, msg=rc_early.stderr + rc_early.stdout)
                 m_e = re.search(r"Kept sandbox dir:\s*(.+)", rc_early.stderr)
@@ -885,7 +885,7 @@ class TestSecurityHardening(unittest.TestCase):
         if platform.system() in {"Darwin", "Linux"}:
             r_dry = run_cli(
                 "run-sandboxed", str(EXAMPLE_MT940), "--dry-run-grants",
-                "--", sys.executable, "-c", "print('APPROVED_GRANT_OK')",
+                "--", "python3", "-c", "print('APPROVED_GRANT_OK')",
             )
             if r_dry.returncode == 0:
                 m_sha = re.search(r"Grant Approval SHA:\s*([0-9a-f]{64})", r_dry.stdout)
@@ -902,7 +902,7 @@ class TestSecurityHardening(unittest.TestCase):
                 r_bad = run_cli(
                     "run-sandboxed", str(EXAMPLE_MT940),
                     "--require-grant-sha256", "0" * 64,
-                    "--", sys.executable, "-c", "print('MUST_NOT_RUN')",
+                    "--", "python3", "-c", "print('MUST_NOT_RUN')",
                 )
                 self.assertEqual(r_bad.returncode, 2)
                 self.assertNotIn("MUST_NOT_RUN", r_bad.stdout)
@@ -912,7 +912,7 @@ class TestSecurityHardening(unittest.TestCase):
                     "--answers", '{"runtime_language": "TypeScript (Node)"}',
                     "--require-grant-sha256", approved_sha,
                     "--dry-run-grants",
-                    "--", sys.executable, "-c", "print('APPROVED_GRANT_OK')",
+                    "--", "python3", "-c", "print('APPROVED_GRANT_OK')",
                 )
                 self.assertEqual(r_drift.returncode, 2)
                 # Matching approval digest succeeds cleanly on macOS
@@ -920,7 +920,7 @@ class TestSecurityHardening(unittest.TestCase):
                     r_ok = run_cli(
                         "run-sandboxed", str(EXAMPLE_MT940),
                         "--require-grant-sha256", approved_sha,
-                        "--", sys.executable, "-c", "print('APPROVED_GRANT_OK')",
+                        "--", "python3", "-c", "print('APPROVED_GRANT_OK')",
                     )
                     self.assertEqual(r_ok.returncode, 0, msg=r_ok.stderr + r_ok.stdout)
                     self.assertIn("APPROVED_GRANT_OK", r_ok.stdout)
@@ -943,7 +943,7 @@ class TestSecurityHardening(unittest.TestCase):
                     "except PermissionError:\n"
                     "  print('DARWIN_DEFAULT_DENY_READ_OK')\n"
                 )
-                r_dd = run_cli("run-sandboxed", str(EXAMPLE_MT940), "--", sys.executable, "-c", probe)
+                r_dd = run_cli("run-sandboxed", str(EXAMPLE_MT940), "--", "python3", "-c", probe)
                 self.assertEqual(r_dd.returncode, 0, msg=r_dd.stderr + r_dd.stdout)
                 self.assertIn("DARWIN_DEFAULT_DENY_READ_OK", r_dd.stdout)
 

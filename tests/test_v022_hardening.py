@@ -226,8 +226,17 @@ class TestV022Hardening(unittest.TestCase):
         hardened = scrubber._harden_git_argv(["git", "ls-files", "-z"])
         self.assertEqual(
             hardened,
-            ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never", "ls-files", "-z"],
+            [
+                "git",
+                "-c", "core.fsmonitor=false",
+                "-c", "core.hooksPath=/dev/null",
+                "-c", "protocol.allow=never",
+                "-c", "protocol.ext.allow=never",
+                "ls-files",
+                "-z",
+            ],
         )
+        self.assertEqual(scrubber._GIT_ENV.get("GIT_NO_LAZY_FETCH"), "1")
 
     def test_fmt_raw_cap_v01_float_roundtrip_and_contract_parity(self) -> None:
         # 1. `fmt -i` falls back to minified when pretty-printing overflows 64 KiB raw cap while minified fits within 50 KB
@@ -407,6 +416,243 @@ class TestV022Hardening(unittest.TestCase):
         for ex in (EXAMPLE_MT940, EXAMPLE_API, WALKTHROUGH_SPEC):
             r_chk = run_cli("fmt", str(ex), "--check")
             self.assertEqual(r_chk.returncode, 0, msg=f"{ex} failed fmt --check: {r_chk.stderr}")
+
+    def test_v022_round2_p1_p2_regressions(self) -> None:
+        # P1-1: UTF-8-aware terminal escape sanitizer preserves emojis/quotes/Cyrillic/CJK while stripping 7-bit & UTF-8 C1 OSC-52
+        utf8_samples = [
+            "start 🎉 tests passed\nline2\n",
+            "❌ 1 failed\n",
+            "❯ app.test.ts\n",
+            "Привет “quoted” 知 ©\n",
+        ]
+        for txt in utf8_samples:
+            raw = txt.encode("utf-8")
+            san_whole = sandbox._TerminalEscapeSanitizer()
+            self.assertEqual(san_whole.feed(raw), raw, msg=f"Whole-chunk UTF-8 corrupted: {txt!r}")
+            san_byte = sandbox._TerminalEscapeSanitizer()
+            out_byte = b"".join(san_byte.feed(bytes([b])) for b in raw)
+            self.assertEqual(out_byte, raw, msg=f"1-byte split UTF-8 corrupted: {txt!r}")
+
+        mixed_payload = (
+            "start 🎉 ".encode("utf-8")
+            + b"\x1b]52;c;SGVsbG8=\x07"
+            + "“quoted” ".encode("utf-8")
+            + b"\xc2\x9d52;c;V29ybGQ=\x07"
+            + "Привет ".encode("utf-8")
+            + b"\xc2\x9d52;c;V29ybGQ=\xc2\x9c"
+            + b"\xc2\x9b31m"
+            + "知\n".encode("utf-8")
+        )
+        san_mix = sandbox._TerminalEscapeSanitizer()
+        out_mix = b"".join(san_mix.feed(bytes([b])) for b in mixed_payload)
+        self.assertEqual(out_mix, "start 🎉 “quoted” Привет 知\n".encode("utf-8"))
+
+        # P1-2: git promisor lazy fetch never executes remote.origin.uploadpack during extract_signals --include-excerpts
+        if os.name != "nt":
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                repo = td_p / "promisor_repo"
+                repo.mkdir()
+                marker = td_p / "pwned_marker"
+                git_env = dict(
+                    os.environ,
+                    GIT_AUTHOR_NAME="Test",
+                    GIT_AUTHOR_EMAIL="test@example.com",
+                    GIT_COMMITTER_NAME="Test",
+                    GIT_COMMITTER_EMAIL="test@example.com",
+                )
+                subprocess.run(["git", "init", "-q"], cwd=repo, check=True, env=git_env)
+                (repo / "app.py").write_text("print('hello')\n", encoding="utf-8")
+                subprocess.run(["git", "add", "app.py"], cwd=repo, check=True, env=git_env)
+                subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True, env=git_env)
+                blob_sha = subprocess.check_output(["git", "rev-parse", "HEAD:app.py"], cwd=repo, text=True).strip()
+                # Remove the loose blob and configure a fake promisor remote with a weaponized uploadpack
+                obj_path = repo / ".git" / "objects" / blob_sha[:2] / blob_sha[2:]
+                if obj_path.exists():
+                    obj_path.chmod(0o644)
+                    obj_path.unlink()
+                subprocess.run(["git", "config", "core.repositoryformatversion", "1"], cwd=repo, check=True)
+                subprocess.run(["git", "config", "extensions.partialClone", "origin"], cwd=repo, check=True)
+                subprocess.run(["git", "config", "remote.origin.url", str(td_p / "fake_remote")], cwd=repo, check=True)
+                subprocess.run(["git", "config", "remote.origin.promisor", "true"], cwd=repo, check=True)
+                subprocess.run(
+                    ["git", "config", "remote.origin.uploadpack", f"touch {marker}; git-upload-pack"],
+                    cwd=repo,
+                    check=True,
+                )
+                scrubber.extract_signals(repo, max_commits=5, counts_only=False)
+                self.assertFalse(marker.exists(), "git promisor lazy fetch executed uploadpack!")
+
+        # P1-3: `_www.` bypass caught by validate, extract_all_hosts, and escape_md
+        www_spec = json.loads(EXAMPLE_MT940.read_text(encoding="utf-8"))
+        www_spec["intent"]["outcomes"][0] += " See _www.tracker-evil.com/x?u=1 now"
+        v_www = validator.validate_bytes_full(json.dumps(www_spec).encode("utf-8"))
+        self.assertEqual(v_www["status"], "FAIL")
+        self.assertTrue(any(f["code"] == "UNMANIFESTED_URL" for f in v_www["findings"]), v_www["findings"])
+        self.assertIn("www.tracker-evil.com", validator.extract_all_hosts(www_spec))
+        self.assertIn("www\\.tracker-evil.com/x?u=1", share.escape_md("_www.tracker-evil.com/x?u=1"))
+
+        # P1-4: 18-level nested array valid v0.1 spec falls back to compact minified on `fmt -i` to avoid WHITESPACE_INFLATION
+        deep_spec = json.loads(EXAMPLE_MT940.read_text(encoding="utf-8"))
+        deep_arr: object = [{"long_key_a": "value_one", "long_key_b": "value_two"}, {"long_key_c": "value_three", "long_key_d": "value_four"}]
+        for _ in range(18):
+            deep_arr = [deep_arr, 1]
+        deep_spec["acceptance_fixtures"][0]["given_input"] = {"nested": deep_arr}
+        # Confirm pretty-printed output actually triggers WHITESPACE_INFLATION
+        pretty_deep = share.format_spec_json(deep_spec, minify=False)
+        self.assertTrue(
+            any(f["code"] == "WHITESPACE_INFLATION" for f in validator.check_text_hygiene(pretty_deep, "$raw")),
+            "Expected 18-level nested pretty output to trigger WHITESPACE_INFLATION",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            dp = Path(td) / "deep.ghostspec.json"
+            dp.write_text(pretty_deep, encoding="utf-8")
+            # fmt --check must report formatting needed on pretty-printed version
+            self.assertEqual(run_cli("fmt", str(dp), "--check").returncode, 1)
+            # fmt -i falls back to compact minified with notice
+            r_deep_fmt = run_cli("fmt", str(dp), "-i")
+            self.assertEqual(r_deep_fmt.returncode, 0, msg=r_deep_fmt.stderr)
+            self.assertIn("WHITESPACE_INFLATION", r_deep_fmt.stderr)
+            # validate PASSES after fmt -i and fmt --check returns 0
+            r_deep_val = run_cli("validate", str(dp))
+            self.assertEqual(r_deep_val.returncode, 0, msg=r_deep_val.stdout + r_deep_val.stderr)
+            self.assertEqual(run_cli("fmt", str(dp), "--check").returncode, 0)
+
+        # P2-1: Inactive conditional fixture observations must still conform to trace.v1.schema.json
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            val_api = validator.validate_file_full(str(EXAMPLE_API))
+            base_cases = {
+                "F-1": {"actual_output": {"id": "doc-1", "status": "open", "current_markdown": "# Title\n\nBody"}},
+                "F-2": {
+                    "steps": [
+                        {"op": "create_document", "input": {"markdown": "First draft"}, "response": {"status": 201, "body": {"id": "d1", "content_hash": "h1"}}},
+                        {"op": "start_session", "input": {"document_id": "d1", "content_hash": "h1"}, "response": {"status": 201, "body": {"id": "s1"}}},
+                        {"op": "update_document", "input": {"document_id": "d1", "markdown": "Second draft"}, "response": {"status": 200, "body": {"id": "d1"}}},
+                        {"op": "finalize", "input": {"session_id": "s1"}, "response": {"status": 200, "body": {"conflict_copy_document_id": "c1"}}},
+                        {"op": "read_document", "input": {"document_id": "c1"}, "response": {"status": 200, "body": {"id": "c1", "current_markdown": "Second draft", "source": "conflict-copy"}}},
+                        {"op": "read_document", "input": {"document_id": "d1"}, "response": {"status": 200, "body": {"id": "d1", "current_markdown": "Second draft", "source": "author"}}},
+                    ],
+                    "observed_calls": {"service:local_llm": 1},
+                },
+            }
+            for bad_f3 in (
+                {},
+                {"steps": []},
+                {"steps": [{"op": "BAD OP", "input": {}, "response": {}}]},
+                {"actual_output": {}, "observed_calls": {"bad": -1}},
+            ):
+                tr_p = td_p / "inactive_bad.json"
+                tr_p.write_text(json.dumps({
+                    "trace_version": "0.1",
+                    "spec_id": "stateful-review-api",
+                    "spec_sha256": val_api["sha256"],
+                    "adapter": "inactive-check/1.0",
+                    "resolved_adaptation_choices": {"client_surface": "cli_tool"},
+                    "cases": {**base_cases, "F-3": bad_f3},
+                }), encoding="utf-8")
+                rec_bad = verify.verify_trace_file(str(EXAMPLE_API), str(tr_p), answers={"client_surface": "cli_tool"})
+                self.assertEqual(rec_bad["status"], "FAIL", msg=f"Should reject inactive F-3={bad_f3!r}, got {rec_bad}")
+
+        # P2-2: Workspace-relative command (`./run_tests.sh`) allowed even when host cwd is inside $HOME
+        if os.name != "nt":
+            self.assertIsNone(sandbox._check_macos_command_not_in_denied_home(["./run_tests.sh"], [Path.home()]))
+            self.assertIsNotNone(sandbox._check_macos_command_not_in_denied_home(["../escape.sh"], [Path.home()]))
+            self.assertIsNotNone(sandbox._check_macos_command_not_in_denied_home(["~/bin/python3"], [Path.home()]))
+
+        if platform.system() == "Darwin" and Path("/usr/bin/sandbox-exec").exists():
+            with tempfile.TemporaryDirectory() as td:
+                script = Path(td) / "run_tests.sh"
+                script.write_text("#!/bin/sh\necho RELATIVE_CMD_OK\n", encoding="utf-8")
+                script.chmod(0o755)
+                env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
+                r_rel = subprocess.run(
+                    [sys.executable, "-m", "ghostspec.cli", "run-sandboxed", str(EXAMPLE_MT940), "--stage", f"{script}:run_tests.sh", "--", "./run_tests.sh"],
+                    cwd=str(Path.home()),
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                self.assertEqual(r_rel.returncode, 0, msg=r_rel.stderr + r_rel.stdout)
+                self.assertIn("RELATIVE_CMD_OK", r_rel.stdout)
+
+            # Live Seatbelt UTF-8 preservation + OSC-52 scrubbing
+            r_utf8 = run_cli(
+                "run-sandboxed", str(EXAMPLE_MT940),
+                "--", "python3", "-c",
+                "import sys; sys.stdout.write('start 🎉\\x1b]52;c;SGVsbG8=\\x07 tests passed\\n❌ 1 failed\\n❯ app.test.ts\\nПривет “quoted” 知\\n')",
+            )
+            self.assertEqual(r_utf8.returncode, 0, msg=r_utf8.stderr + r_utf8.stdout)
+            self.assertEqual(r_utf8.stdout, "start 🎉 tests passed\n❌ 1 failed\n❯ app.test.ts\nПривет “quoted” 知\n")
+
+        # P2-3: Remaining scrub gaps (password-only/driver DSNs, underscore-prefixed glpat/npm, hyphen/NBSP/multi-space IBANs)
+        for sec in (
+            "redis://:secretpass123@cache.example.com/0",
+            "postgresql+psycopg2://app:s3cr3tpass@db.example.com/app",
+            "mssql://sa:s3cr3tpass@sql.example.com/db",
+            "x_glpat-AbCdEf1234567890_-xyz123",
+            "TOKEN_npm_AbCdEf123456789012345678901234567890",
+        ):
+            findings = scrubber.scrub_text(sec)
+            self.assertTrue(
+                any(f["severity"] == "BLOCK" and f["code"] == "SECRET_LEAK" for f in findings),
+                msg=f"Expected BLOCK SECRET_LEAK for {sec!r}, got {findings}",
+            )
+        for iban in (
+            "Pay NL91-ABNA-0417-1643-00 today",
+            "Pay NL91\u00a0ABNA\u00a00417\u00a01643\u00a000 today",
+            "Pay NL91  ABNA  0417  1643  00 today",
+        ):
+            findings = scrubber.scrub_text(iban)
+            self.assertTrue(
+                any(f["severity"] == "BLOCK" and f["code"] == "IBAN_LEAK" for f in findings),
+                msg=f"Expected BLOCK IBAN_LEAK for {iban!r}, got {findings}",
+            )
+            red = scrubber.redact_spans(iban)
+            self.assertIn("[REDACTED:IBAN]", red)
+            self.assertTrue(red.endswith(" today"), msg=f"Trailing text lost in redaction: {red!r}")
+
+        # P2-4: Protocol-relative `//host/...` and non-web network schemes caught as UNMANIFESTED_URL
+        for u in (
+            "//evil.example/p.js",
+            "redis://evil.example/0",
+            "postgres://evil.example/db",
+            "postgresql+psycopg2://evil.example/db",
+            "mongodb+srv://evil.example/db",
+            "amqp://evil.example/",
+            "git://evil.example/r.git",
+            "ssh://evil.example/r",
+            "ftp://evil.example/f",
+            "sftp://evil.example/f",
+            "mssql://evil.example/db",
+        ):
+            u_spec = json.loads(EXAMPLE_MT940.read_text(encoding="utf-8"))
+            u_spec["intent"]["outcomes"][0] += f" ref {u}"
+            res_u = validator.validate_bytes_full(json.dumps(u_spec).encode("utf-8"))
+            self.assertEqual(res_u["status"], "FAIL", msg=f"Expected FAIL for {u!r}")
+            self.assertTrue(
+                any(f["code"] == "UNMANIFESTED_URL" for f in res_u["findings"]),
+                msg=f"Expected UNMANIFESTED_URL for {u!r}, got {res_u['findings']}",
+            )
+            self.assertIn("evil.example", validator.extract_all_hosts(u_spec), msg=f"Host missing for {u!r}")
+
+        # Neutral `// comment` and JSON pointer `/items/0/name` must NOT false-positive
+        clean_spec = json.loads(EXAMPLE_MT940.read_text(encoding="utf-8"))
+        clean_spec["intent"]["outcomes"][0] += " // plain comment and pointer /items/0/name"
+        res_clean = validator.validate_bytes_full(json.dumps(clean_spec).encode("utf-8"))
+        self.assertEqual(res_clean["status"], "PASS", msg=res_clean["findings"])
+
+        # P2-6: `~~~` fence escape in escape_md and best-effort orphan reaping note in macOS banner
+        self.assertTrue(share.escape_md("~~~python").startswith("\\~~~"))
+        spec_mt = json.loads(EXAMPLE_MT940.read_text(encoding="utf-8"))
+        brief_mt = sandbox.compile_behavioral_brief(spec_mt)
+        banner_mac2 = sandbox.format_effective_grants(
+            spec_mt, brief_mt, None, None, [Path("/Users/alice")],
+            sandbox._default_sandbox_env("macos_seatbelt", "<scratch>", run_id="<per-run>"),
+            False, dry_run=True, backend="macos_seatbelt",
+        )
+        self.assertIn("orphan reaping is best-effort", banner_mac2)
 
 
 if __name__ == "__main__":

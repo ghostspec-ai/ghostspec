@@ -54,8 +54,8 @@ SECRET_PATTERNS = [
     (re.compile(r"(?i)(?<![A-Za-z0-9])aws[_-]?secret[_-]?(?:access[_-]?)?key(?![A-Za-z0-9])['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9/+=]{40}['\"]?"), "AWS Secret Access Key"),
     (re.compile(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b"), "GitHub token"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"), "GitHub fine-grained PAT"),
-    (re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b"), "GitLab personal access token"),
-    (re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b"), "npm access token"),
+    (re.compile(r"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{20,}\b"), "GitLab personal access token"),
+    (re.compile(r"(?<![A-Za-z0-9])npm_[A-Za-z0-9]{20,}\b"), "npm access token"),
     (re.compile(r"\b(sk|rk)_(live|test)_[A-Za-z0-9]{16,}\b"), "Stripe API key"),
     (re.compile(r"\bsk-(proj-|ant-)?[A-Za-z0-9_-]{24,}\b"), "LLM provider API key (sk-...)"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b"), "Slack token"),
@@ -64,7 +64,7 @@ SECRET_PATTERNS = [
     (re.compile(r"(?i)\bAuthorization\s*:\s*(?:Bearer|Basic)\s+[A-Za-z0-9_/+=-]{12,}"), "Authorization credential header"),
     (
         re.compile(
-            r"(?i)(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|s?ftp)://[^\s/@:]+:[^\s/@]+@[^\s/]+"
+            r"(?i)(?:https?|postgres(?:ql)?|mysql|mariadb|mssql|mongodb|rediss?|amqps?|s?ftp)(?:\+[a-z0-9.-]+)?://[^\s/@:]*:[^\s/@]+@[^\s/]+"
         ),
         "Credential-bearing URL",
     ),
@@ -81,7 +81,7 @@ SECRET_PATTERNS = [
 ]
 
 IBAN_RE = re.compile(r"\b([A-Z]{2}\d{2}[A-Z0-9]{11,30})\b", re.IGNORECASE)
-SPACED_IBAN_RE = re.compile(r"\b([A-Z]{2}\d{2}(?: [A-Z0-9]{1,4}){3,9})\b", re.IGNORECASE)
+SPACED_IBAN_RE = re.compile(r"\b([A-Z]{2}\d{2}(?:[ \t\u00a0-]+[A-Z0-9]{1,4}){3,9})\b", re.IGNORECASE)
 UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
 HIGH_ENTROPY_RE = re.compile(r"(?<![A-Za-z0-9_/+=-])[A-Za-z0-9_/+=-]{24,120}(?![A-Za-z0-9_/+=-])")
 SYNTHETIC_IBAN_PREFIXES = ("NL00BANK", "XX00", "DE00BANK", "GB00BANK")
@@ -212,9 +212,10 @@ def _is_real_iban_candidate(tok: str) -> bool:
 
 
 def _extract_spaced_iban_prefix(tok: str) -> str | None:
-    parts = tok.split(" ")
-    for end in range(len(parts), 3, -1):
-        compact = "".join(parts[:end])
+    chunks = re.split(r"([ \t\u00a0-]+)", tok)
+    groups = chunks[0::2]
+    for end in range(len(groups), 3, -1):
+        compact = "".join(groups[:end])
         if not (15 <= len(compact) <= 34):
             continue
         if compact.upper().startswith(SYNTHETIC_IBAN_PREFIXES):
@@ -222,7 +223,7 @@ def _extract_spaced_iban_prefix(tok: str) -> str | None:
         if sum(ch.isdigit() for ch in compact[4:]) < 4:
             continue
         if _iban_mod97_valid(compact):
-            return " ".join(parts[:end])
+            return "".join(chunks[: 2 * end - 1])
     return None
 
 
@@ -398,12 +399,13 @@ _FCHDIR_EXEC_SNIPPET = (
 _GIT_HARDEN_FLAGS = (
     "-c", "core.fsmonitor=false",
     "-c", "core.hooksPath=/dev/null",
+    "-c", "protocol.allow=never",
     "-c", "protocol.ext.allow=never",
 )
 
 
 def _harden_git_argv(argv: list[str]) -> list[str]:
-    """Disable repo-controlled git hooks, fsmonitor daemons, and ext:: transport on every git invocation."""
+    """Disable repo-controlled git hooks, fsmonitor daemons, promisor fetches, and transport protocols."""
     if not argv:
         return argv
     return [argv[0], *_GIT_HARDEN_FLAGS, *argv[1:]]
@@ -419,10 +421,12 @@ def _run_git_bounded(
 ) -> tuple[bytes, bool]:
     """Run git command bound to pinned `root_fd` via post-exec fchdir (zero preexec_fn fork deadlock)."""
     incomplete = False
+    safe_env = dict(env)
+    safe_env["GIT_NO_LAZY_FETCH"] = "1"
     popen_kw: dict[str, Any] = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.DEVNULL,
-        "env": env,
+        "env": safe_env,
     }
     safe_argv = _harden_git_argv(argv)
     launch_argv = safe_argv
@@ -718,6 +722,7 @@ _GIT_ENV = {
     "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin",
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_TERMINAL_PROMPT": "0",
+    "GIT_NO_LAZY_FETCH": "1",
     "LC_ALL": "C.UTF-8",
 }
 _LOCAL_ONLY_WARNING = "Local extraction artifact — review before sharing; do not commit raw excerpts from private repos."
@@ -1094,6 +1099,7 @@ def _run_git_bounded_windows(
         "PATH": str(git_exe.parent),
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_TERMINAL_PROMPT": "0",
+        "GIT_NO_LAZY_FETCH": "1",
         "LC_ALL": "C.UTF-8",
     }
     for key in ("SystemRoot", "COMSPEC", "TEMP", "TMP"):

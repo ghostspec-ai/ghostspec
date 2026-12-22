@@ -585,6 +585,32 @@ def error_receipt(
     return out
 
 
+_INACTIVE_STEP_OP_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$", re.ASCII)
+
+
+def _validate_inactive_trace_case(cid: str, obs: dict[str, Any]) -> str | None:
+    """Enforce schemas/trace.v1.schema.json structure on inactive conditional cases too."""
+    has_actual = "actual_output" in obs
+    has_steps = "steps" in obs
+    if not has_actual and not has_steps:
+        return f"Trace case {cid!r} must contain either 'actual_output' or 'steps'."
+    if has_steps:
+        steps = obs["steps"]
+        if not isinstance(steps, list) or not (1 <= len(steps) <= 12):
+            return f"Trace case {cid!r} 'steps' must be an array of 1..12 recorded steps."
+        for idx, st in enumerate(steps, start=1):
+            if not isinstance(st, dict) or not {"op", "input", "response"}.issubset(st.keys()):
+                return f"Trace case {cid!r} step[{idx}] must be an object with 'op', 'input', and 'response'."
+            if not isinstance(st["op"], str) or _INACTIVE_STEP_OP_RE.fullmatch(st["op"]) is None:
+                return f"Trace case {cid!r} step[{idx}] 'op' must match ^[a-z][a-z0-9_]{{0,31}}$."
+    if "observed_calls" in obs:
+        oc_errs: list[str] = []
+        _validate_observed_calls(obs["observed_calls"], oc_errs)
+        if oc_errs:
+            return f"Trace case {cid!r}: {oc_errs[0]}"
+    return None
+
+
 def verify_trace_file(
     spec_path: str,
     trace_path: str,
@@ -674,6 +700,7 @@ def verify_trace_file(
     unknown_case_count = sum(1 for cid in cases if cid not in all_spec_fixture_ids)
     if unknown_case_count:
         return fail(f"Trace contains {unknown_case_count} unrecognized fixture case(s) not declared in spec.")
+    active_fixture_ids = {f["id"] for f in brief["acceptance_fixtures"]}
     for cid, obs in cases.items():
         if not isinstance(obs, dict):
             return fail(f"Trace case {cid!r} must be a JSON object.")
@@ -681,6 +708,10 @@ def verify_trace_file(
             return fail(f"Trace case {cid!r} cannot contain both 'actual_output' and 'steps'.")
         if "observed_calls" in obs and not isinstance(obs["observed_calls"], dict):
             return fail(f"Trace case {cid!r} 'observed_calls' must be a JSON object when provided.")
+        if cid not in active_fixture_ids:
+            inactive_err = _validate_inactive_trace_case(cid, obs)
+            if inactive_err is not None:
+                return fail(inactive_err)
 
     results: list[dict[str, Any]] = []
     for fix in brief["acceptance_fixtures"]:

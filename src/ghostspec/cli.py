@@ -21,6 +21,7 @@ from .validator import (
     MAX_MINIFIED_SPEC_BYTES,
     MAX_RAW_SPEC_BYTES,
     check_json_budget,
+    check_text_hygiene,
     dumps_json_exact,
     load_json_strict,
     read_bounded,
@@ -359,8 +360,13 @@ def cmd_fmt(args: argparse.Namespace) -> int:
         return _emit_error(ValueError(f"Could not encode formatted JSON as strict UTF-8: {exc}"))
 
     min_len = len(min_bytes.rstrip(b"\n"))
-    if len(formatted_bytes) > MAX_RAW_SPEC_BYTES or min_len > MAX_MINIFIED_SPEC_BYTES:
-        if not args.minify and len(min_bytes) <= MAX_RAW_SPEC_BYTES and min_len <= MAX_MINIFIED_SPEC_BYTES:
+    raw_too_big = len(formatted_bytes) > MAX_RAW_SPEC_BYTES
+    min_too_big = min_len > MAX_MINIFIED_SPEC_BYTES
+    ws_inflated = (not args.minify) and any(
+        f["code"] == "WHITESPACE_INFLATION" for f in check_text_hygiene(formatted, "$raw")
+    )
+    if raw_too_big or min_too_big:
+        if not args.minify and len(min_bytes) <= MAX_RAW_SPEC_BYTES and not min_too_big:
             orig_len = len(formatted_bytes)
             formatted = min_formatted
             formatted_bytes = min_bytes
@@ -376,6 +382,16 @@ def cmd_fmt(args: argparse.Namespace) -> int:
                     f"minified {min_len}/{MAX_MINIFIED_SPEC_BYTES} bytes); refusing to write."
                 )
             )
+    elif ws_inflated and not any(
+        f["code"] == "WHITESPACE_INFLATION" for f in check_text_hygiene(min_formatted, "$raw")
+    ):
+        formatted = min_formatted
+        formatted_bytes = min_bytes
+        print(
+            f"[ghostspec] Pretty-printed output triggered WHITESPACE_INFLATION (deep indentation); "
+            f"falling back to compact minified format ({len(formatted_bytes)} bytes).",
+            file=sys.stderr,
+        )
 
     if args.check:
         if raw == formatted_bytes:

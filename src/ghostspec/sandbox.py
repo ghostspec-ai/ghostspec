@@ -1129,64 +1129,135 @@ def _peek_child_state_nowait(pid: int) -> str:
 
 
 class _TerminalEscapeSanitizer:
-    """Streaming byte sanitizer that strips ANSI CSI/OSC (including OSC-52 clipboard), DCS/PM/APC, and ESC sequences."""
+    """UTF-8-aware streaming byte sanitizer that strips ANSI CSI/OSC (including OSC-52), DCS/PM/APC, and C1 controls.
+
+    Preserves all valid UTF-8 multibyte characters (emojis, smart quotes, Cyrillic, CJK, etc.) byte-for-byte,
+    even when split across chunk boundaries, while stripping 7-bit ESC sequences, UTF-8-encoded C1 controls
+    (U+0080..U+009F = 0xC2 0x80..0x9F), and invalid standalone raw 0x80..0x9F bytes.
+    """
 
     _NORMAL = 0
     _ESC = 1
     _CSI = 2
     _OSC = 3
     _OSC_ESC = 4
-    _ESC_ONE = 5
+    _OSC_C2 = 5
+    _ESC_ONE = 6
 
     def __init__(self) -> None:
         self._state = self._NORMAL
         self._seq_len = 0
+        self._utf8_buf = bytearray()
+        self._utf8_rem = 0
+
+    @staticmethod
+    def _utf8_lead_len(b: int) -> int:
+        if 0xC2 <= b <= 0xDF:
+            return 2
+        if 0xE0 <= b <= 0xEF:
+            return 3
+        if 0xF0 <= b <= 0xF4:
+            return 4
+        return 0
+
+    def _valid_utf8_continuation(self, b: int) -> bool:
+        if not (0x80 <= b <= 0xBF):
+            return False
+        if len(self._utf8_buf) == 1:
+            lead = self._utf8_buf[0]
+            if lead == 0xE0 and b < 0xA0:
+                return False
+            if lead == 0xED and b > 0x9F:
+                return False
+            if lead == 0xF0 and b < 0x90:
+                return False
+            if lead == 0xF4 and b > 0x8F:
+                return False
+        return True
+
+    def _handle_normal_byte(self, b: int, out: bytearray) -> None:
+        if self._utf8_rem > 0:
+            if self._valid_utf8_continuation(b):
+                self._utf8_buf.append(b)
+                self._utf8_rem -= 1
+                if self._utf8_rem == 0:
+                    if len(self._utf8_buf) == 2 and self._utf8_buf[0] == 0xC2 and 0x80 <= self._utf8_buf[1] <= 0x9F:
+                        c1 = self._utf8_buf[1]
+                        self._utf8_buf.clear()
+                        if c1 == 0x9B:
+                            self._state, self._seq_len = self._CSI, 2
+                        elif c1 in (0x90, 0x98, 0x9D, 0x9E, 0x9F):
+                            self._state, self._seq_len = self._OSC, 2
+                        return
+                    out.extend(self._utf8_buf)
+                    self._utf8_buf.clear()
+                return
+            # Malformed UTF-8 sequence: discard incomplete lead bytes and re-process `b` cleanly
+            self._utf8_buf.clear()
+            self._utf8_rem = 0
+
+        if b == 0x1B:
+            self._state, self._seq_len = self._ESC, 1
+        elif b < 0x80:
+            out.append(b)
+        elif 0x80 <= b <= 0x9F:
+            # Standalone invalid raw C1 byte (not a continuation of a valid UTF-8 sequence)
+            if b == 0x9B:
+                self._state, self._seq_len = self._CSI, 1
+            elif b in (0x90, 0x98, 0x9D, 0x9E, 0x9F):
+                self._state, self._seq_len = self._OSC, 1
+        else:
+            lead_len = self._utf8_lead_len(b)
+            if lead_len > 0:
+                self._utf8_buf.append(b)
+                self._utf8_rem = lead_len - 1
+            # Else invalid raw byte (0xA0..0xC1, 0xF5..0xFF): drop safely
 
     def feed(self, data: bytes) -> bytes:
-        if self._state == self._NORMAL and b"\x1b" not in data and not any(b in data for b in (0x90, 0x9B, 0x9D, 0x9E, 0x9F)):
+        if self._state == self._NORMAL and self._utf8_rem == 0 and data.isascii() and b"\x1b" not in data:
             return data
         out = bytearray()
-        st = self._state
-        slen = self._seq_len
         for b in data:
+            st = self._state
             if st == self._NORMAL:
-                if b == 0x1B:
-                    st, slen = self._ESC, 1
-                elif b == 0x9B:
-                    st, slen = self._CSI, 1
-                elif b in (0x90, 0x9D, 0x9E, 0x9F):
-                    st, slen = self._OSC, 1
-                else:
-                    out.append(b)
+                self._handle_normal_byte(b, out)
             elif st == self._ESC:
                 if b == 0x5B:  # '[' -> CSI
-                    st, slen = self._CSI, 2
+                    self._state, self._seq_len = self._CSI, 2
                 elif b in (0x5D, 0x50, 0x5E, 0x5F, 0x58):  # ']', 'P', '^', '_', 'X' -> OSC/DCS/PM/APC/SOS
-                    st, slen = self._OSC, 2
+                    self._state, self._seq_len = self._OSC, 2
                 elif b in (0x28, 0x29, 0x2A, 0x2B):  # charset designators
-                    st, slen = self._ESC_ONE, 2
+                    self._state, self._seq_len = self._ESC_ONE, 2
                 else:
-                    st, slen = self._NORMAL, 0
+                    self._state, self._seq_len = self._NORMAL, 0
             elif st == self._ESC_ONE:
-                st, slen = self._NORMAL, 0
+                self._state, self._seq_len = self._NORMAL, 0
             elif st == self._CSI:
-                slen += 1
-                if (0x40 <= b <= 0x7E) or slen >= 4096:
-                    st, slen = self._NORMAL, 0
+                self._seq_len += 1
+                if (0x40 <= b <= 0x7E) or self._seq_len >= 4096:
+                    self._state, self._seq_len = self._NORMAL, 0
             elif st == self._OSC:
-                slen += 1
-                if b in (0x07, 0x9C) or slen >= 65536:
-                    st, slen = self._NORMAL, 0
+                self._seq_len += 1
+                if b in (0x07, 0x9C) or self._seq_len >= 65536:
+                    self._state, self._seq_len = self._NORMAL, 0
                 elif b == 0x1B:
-                    st = self._OSC_ESC
+                    self._state = self._OSC_ESC
+                elif b == 0xC2:
+                    self._state = self._OSC_C2
             elif st == self._OSC_ESC:
-                slen += 1
-                if b == 0x5C or slen >= 65536:  # ST = ESC \
-                    st, slen = self._NORMAL, 0
+                self._seq_len += 1
+                if b == 0x5C or self._seq_len >= 65536:  # ST = ESC \
+                    self._state, self._seq_len = self._NORMAL, 0
                 elif b != 0x1B:
-                    st = self._OSC
-        self._state = st
-        self._seq_len = slen
+                    self._state = self._OSC
+            elif st == self._OSC_C2:
+                self._seq_len += 1
+                if b == 0x9C or self._seq_len >= 65536:  # UTF-8 ST = 0xC2 0x9C
+                    self._state, self._seq_len = self._NORMAL, 0
+                elif b == 0x1B:
+                    self._state = self._OSC_ESC
+                elif b != 0xC2:
+                    self._state = self._OSC
         return bytes(out)
 
 
@@ -1666,7 +1737,11 @@ def format_effective_grants(
     env_note = (
         "(all other host env vars stripped; --unshare-pid isolates host processes)"
         if backend == "linux_bwrap"
-        else "(child env stripped; caveat: macOS Seatbelt runs same-UID and cannot block KERN_PROCARGS2 reads of other host processes' env vars — use Linux bwrap or a VM for untrusted code when host env holds secrets)"
+        else (
+            "(child env stripped; caveats: macOS Seatbelt runs same-UID and cannot block KERN_PROCARGS2 reads of "
+            "other host processes' env vars — use Linux bwrap or a VM for untrusted code when host env holds secrets; "
+            "orphan reaping is best-effort for detached Apple platform binaries)"
+        )
     )
 
     header = (
@@ -1829,11 +1904,23 @@ def _resolve_macos_python3_command(
 
 
 def _check_macos_command_not_in_denied_home(command: list[str], home_roots: list[Path]) -> str | None:
-    """Reject explicit command executables inside Seatbelt-denied $HOME with an actionable error before launch."""
+    """Reject explicit absolute/~ command executables inside Seatbelt-denied $HOME or relative paths escaping workspace.
+
+    Workspace-relative commands like `./run_tests.sh` run with `cwd=workspace`, NOT host `cwd`, so they are allowed
+    even when `ghostspec run-sandboxed` is invoked from under `$HOME`.
+    """
     if not command or not command[0]:
         return None
     exe = command[0]
     if "/" not in exe and not exe.startswith("~"):
+        return None
+    if not os.path.isabs(exe) and not exe.startswith("~"):
+        norm = os.path.normpath(exe)
+        if norm == ".." or norm.startswith("../"):
+            return (
+                f"Error: Relative command executable {exe!r} escapes the sandbox workspace ('..'). "
+                "Stage scripts into the workspace and invoke them via a workspace-relative path like './run_tests.sh'."
+            )
         return None
     expanded = os.path.expanduser(exe)
     candidates = [Path(os.path.abspath(expanded))]

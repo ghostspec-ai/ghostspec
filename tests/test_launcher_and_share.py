@@ -152,7 +152,7 @@ class TestLauncherAndShare(unittest.TestCase):
             res = run_cli(
                 "run-sandboxed", str(EXAMPLE_MT940),
                 "--answers", '{"runtime_language": "TypeScript (Node)"}',
-                "--", sys.executable, "-c", probe,
+                "--", "python3", "-c", probe,
                 env=env_with_secret,
             )
             self.assertEqual(res.returncode, 0, msg=res.stderr + res.stdout)
@@ -194,7 +194,7 @@ class TestLauncherAndShare(unittest.TestCase):
             res_st = run_cli(
                 "run-sandboxed", str(EXAMPLE_MT940),
                 "--stage", f"{src_dir}:.",
-                "--", sys.executable, "-c", probe_stage,
+                "--", "python3", "-c", probe_stage,
             )
             self.assertEqual(res_st.returncode, 0, msg=res_st.stderr + res_st.stdout)
             self.assertIn("STAGE_OK", res_st.stdout)
@@ -207,7 +207,7 @@ class TestLauncherAndShare(unittest.TestCase):
             res_sym = run_cli(
                 "run-sandboxed", str(EXAMPLE_MT940),
                 "--stage", str(bad_dir),
-                "--", sys.executable, "-c", "print('NO')",
+                "--", "python3", "-c", "print('NO')",
             )
             self.assertNotEqual(res_sym.returncode, 0)
 
@@ -249,7 +249,7 @@ class TestLauncherAndShare(unittest.TestCase):
             res_lo = run_cli(
                 "run-sandboxed", str(EXAMPLE_API),
                 "--allow-localhost",
-                "--", sys.executable, "-c", probe_lo,
+                "--", "python3", "-c", probe_lo,
             )
             self.assertEqual(res_lo.returncode, 0, msg=res_lo.stderr + res_lo.stdout)
             self.assertIn("LOCALHOST_ONLY_OK", res_lo.stdout)
@@ -258,7 +258,7 @@ class TestLauncherAndShare(unittest.TestCase):
             # 4. Without --allow-localhost, binding localhost is denied
             res_nolo = run_cli(
                 "run-sandboxed", str(EXAMPLE_API),
-                "--", sys.executable, "-c", "import socket; s=socket.socket(); s.bind(('localhost', 0))",
+                "--", "python3", "-c", "import socket; s=socket.socket(); s.bind(('localhost', 0))",
             )
             self.assertNotEqual(res_nolo.returncode, 0)
 
